@@ -1,6 +1,6 @@
 # The whole service with a real client: headscale, tsnet and real restic. What
 # grants mean is in grants.nix. The Go tests cover clouds: only Jotta is linked
-# in.
+# in, and here only the part of it that takes a login token.
 args:
 let
   common = import ./common.nix args;
@@ -12,16 +12,21 @@ in
     alpha = common.tailnet;
 
     server =
-      { lib, ... }:
+      { lib, pkgs, ... }:
       {
         imports = [ (common.server [ "alpha" ]) ];
 
+        environment.systemPackages = [ pkgs.python3 ];
+
         services.tsrestic = {
+          settings.rclone_config = "/var/lib/tsrestic/rclone.conf";
           settings.tailnets.alpha = {
             ops = true;
             # Its disk does not mount. Nothing else may notice.
             stores.gone.path = "/srv/gone";
+            stores.jotta.rclone = "Jotta:";
           };
+          loginTokenFiles.Jotta = "/root/jotta.token";
           prune = {
             web = {
               tailnet = "alpha";
@@ -87,6 +92,7 @@ in
     + ''
       LOSSY = "${./lossy.py}"
       HOG = "${./hog.py}"
+      JOTTA = "${./jotta.py}"
     ''
     + builtins.readFile ./service.py;
 }

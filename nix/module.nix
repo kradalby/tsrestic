@@ -15,10 +15,13 @@ let
     lib.attrValues tailnets
   );
 
-  credential = tailnet: "tskey-${tailnet}";
+  credentials = "/run/credentials/tsrestic.service";
   settings = lib.recursiveUpdate cfg.settings {
+    login_token_files = lib.mapAttrs (
+      section: _: "${credentials}/jotta-${section}"
+    ) cfg.loginTokenFiles;
     tailnets = lib.mapAttrs (tailnet: _: {
-      auth_key_file = "/run/credentials/tsrestic.service/${credential tailnet}";
+      auth_key_file = "${credentials}/tskey-${tailnet}";
     }) cfg.authKeyFiles;
   };
 in
@@ -60,8 +63,8 @@ in
         never with tmpfiles: the file is how the service tells the disk from an
         empty mount point.
 
-        Keep rclone_config in /var/lib/tsrestic: rclone writes renewed logins to
-        it.
+        Keep rclone_config in /var/lib/tsrestic: rclone writes logins to it. With
+        loginTokenFiles nobody has to make it.
       '';
     };
 
@@ -72,6 +75,20 @@ in
         home = "/run/agenix/tsrestic-home-tskey";
       };
       description = "Tailscale auth key for each tailnet. systemd reads them as root.";
+    };
+
+    loginTokenFiles = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.pathWith { inStore = false; });
+      default = { };
+      example = {
+        Jotta = "/run/agenix/tsrestic-jotta";
+      };
+      description = ''
+        Personal login token of Jottacloud for each section, which is the part of
+        a store's `rclone` before the colon. A token works once. The login that it
+        gives is kept in rclone_config, and only another token replaces it.
+        systemd reads them as root.
+      '';
     };
   };
 
@@ -117,9 +134,9 @@ in
           "--config"
           (pkgs.writeText "tsrestic.hujson" (builtins.toJSON settings))
         ];
-        LoadCredential = lib.mapAttrsToList (
-          tailnet: path: "${credential tailnet}:${path}"
-        ) cfg.authKeyFiles;
+        LoadCredential =
+          lib.mapAttrsToList (tailnet: path: "tskey-${tailnet}:${path}") cfg.authKeyFiles
+          ++ lib.mapAttrsToList (section: path: "jotta-${section}:${path}") cfg.loginTokenFiles;
         User = "restic";
         Group = "restic";
         StateDirectory = "tsrestic";

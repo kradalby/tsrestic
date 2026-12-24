@@ -1,3 +1,5 @@
+import base64
+
 start_all()
 alpha.wait_for_unit("headscale.service")
 set_policy(
@@ -12,6 +14,13 @@ server.succeed(
     "zfs create -o mountpoint=/srv/alpha tank/alpha",
     "chown restic:restic /srv/alpha && chmod 0700 /srv/alpha",
 )
+login = {"username": "u", "well_known_link": "http://127.0.0.1:8002", "auth_token": "once"}
+token = base64.urlsafe_b64encode(json.dumps(login).encode()).decode().rstrip("=")
+server.succeed(
+    f"echo {token} >/root/jotta.token && chmod 0400 /root/jotta.token",
+    f"systemd-run --unit jotta python3 {JOTTA} 8002",
+)
+server.wait_for_open_port(8002)
 (disk,) = start_server(alpha)
 main = f"restic -r rest:{disk}/disk/main/"
 
@@ -41,6 +50,12 @@ with subtest("a disk that does not mount stops nothing else"):
     for path in ("config", "snapshots/"):
         if (code := request(alpha, disk, "GET", f"/gone/any/{path}")) != 503:
             raise Exception(f"a missing disk answered {code}")
+
+with subtest("a login token is all that Jotta takes"):
+    conf = "/var/lib/tsrestic/rclone.conf"
+    server.wait_until_succeeds(f"grep refresh_token {conf}")
+    server.succeed(f"stat -c '%U %a' {conf} | grep -x 'restic 600'")
+    server.fail(f"journalctl -u tsrestic | grep {token}", f"grep {token} {conf}")
 
 with subtest("a real client backs up, checks and restores"):
     alpha.succeed("mkdir -p /data && head -c 10M /dev/urandom >/data/file")
@@ -196,6 +211,12 @@ with subtest("a restart needs no new key"):
     server.succeed("systemctl restart tsrestic")
     wait_for_status(alpha, disk, "/disk/main/config", 200)
     alpha.succeed(f"{main} backup /data")
+    # The arrivals of each store are read at start, which logs in.
+    server.wait_until_succeeds(
+        "journalctl _SYSTEMD_INVOCATION_ID=$(systemctl show -P InvocationID tsrestic)"
+        " | grep 'cannot read arrivals.*store=jotta'"
+    )
+    server.succeed("journalctl -u jotta | grep -c 'token spent' | grep -x 1")
 
 with subtest("a kill during an upload"):
     # An upload that takes half a minute.

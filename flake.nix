@@ -20,7 +20,7 @@
         overrides = args.tackOverrides or { };
         flakeInputs = args;
       };
-      inherit (inputs) nixpkgs flake-utils;
+      inherit (inputs) nixpkgs flake-utils headscale;
       kn = inputs.kranix.lib;
       callApp = pkgs: kn.callGoApp pkgs inputs.go ./package.nix { };
       common = pkgs: {
@@ -83,7 +83,24 @@
           );
           golangci-lint = kn.goLint c;
           formatting = kn.goFormat c;
-        };
+        }
+        // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (
+          let
+            vmTest =
+              file:
+              pkgs.testers.runNixOSTest (
+                import file {
+                  module = self.nixosModules.default;
+                  inherit (headscale.nixosModules) testkit;
+                  testkitPeer = headscale.nixosModules.testkit-peer;
+                }
+              );
+          in
+          {
+            vm = vmTest ./nix/tests/service.nix;
+            grants = vmTest ./nix/tests/grants.nix;
+          }
+        );
       }
     );
 }

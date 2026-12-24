@@ -49,6 +49,7 @@ restic --retry-lock 2h backup /srv # waits for a prune
 ```hujson
 {
   "rclone_config": "/var/lib/tsrestic/rclone.conf", // only for a store with rclone
+  "login_token_files": { "Jotta": "/run/agenix/tsrestic-jotta" }, // for the first login
   "tailnets": {
     "home": {
       "hostname": "restic",
@@ -66,14 +67,27 @@ restic --retry-lock 2h backup /srv # waits for a prune
 
 A Headscale tailnet also needs `control_url`. A tailnet reaches only its own stores, and
 no two stores may share storage. On NixOS, import `nixosModules.default`, write the same
-in `services.tsrestic.settings`, and give the key as `authKeyFiles.<tailnet>`.
+in `services.tsrestic.settings`, and give the keys as `authKeyFiles.<tailnet>` and
+`loginTokenFiles.<section>`.
 
 - **Disk:** once it is mounted, make an empty file by hand:
   `sudo -u restic touch /storage/restic/.tsrestic`. Without it the store answers 503, so
   an empty mount point never passes for a new store.
-- **Jottacloud:** put `rclone.conf` in the state directory, where user `restic` can write
-  it: rclone saves each renewed login there. Never copy it, because Jotta ends a login
-  that two programs renew. `hard_delete = true` is refused: the trash is the only undo.
+- **Jottacloud:** make a "Personal login token" on <https://www.jottacloud.com/web/secure>
+  and give it as a secret file, as below. It works once: the server trades it for a login
+  when it starts, and rclone keeps that in `rclone_config`, which must stay writable for
+  user `restic`. Never copy that file, because Jotta ends a login that two programs renew.
+  If the journal says that Jotta refused the token, or `invalid_grant`, put a new token in
+  the secret and restart. An `rclone.conf` that has a login already needs no token.
+  `hard_delete = true` is refused: the trash is the only undo.
+
+```nix
+services.tsrestic = {
+  settings.rclone_config = "/var/lib/tsrestic/rclone.conf";
+  settings.tailnets.home.stores.jotta.rclone = "Jotta:";
+  loginTokenFiles.Jotta = config.age.secrets.tsrestic-jotta.path;
+};
+```
 
 ## Prune
 

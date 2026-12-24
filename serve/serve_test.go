@@ -26,6 +26,7 @@ import (
 	_ "github.com/rclone/rclone/backend/alias"
 	_ "github.com/rclone/rclone/backend/local"
 	rclone "github.com/rclone/rclone/fs/config"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"tailscale.com/client/tailscale/apitype"
 	"tailscale.com/ipn/ipnstate"
@@ -210,6 +211,12 @@ func (s *site) wrap(f func(storage) storage) {
 		return f(st), err
 	}
 	s.open.Store(&wrapped)
+}
+
+func unixClient(socket string) *http.Client {
+	return &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return new(net.Dialer).DialContext(ctx, "unix", socket)
+	}}}
 }
 
 func id(content string) string {
@@ -426,6 +433,83 @@ func TestNoState(t *testing.T) {
 		require.NoError(t, err)
 		require.Empty(t, left)
 	})
+}
+
+// TestLocalSocket opens the socket as Run does.
+func TestLocalSocket(t *testing.T) {
+	s := newSite(t, "disk")
+	run, err := os.MkdirTemp("", "r")
+	require.NoError(t, err)
+	t.Cleanup(func() { os.RemoveAll(run) })
+
+	require.Equal(t, 200, s.add(t, "snapshots", "x"))
+
+	s.conf.LocalSocket = filepath.Join(run, "local.sock")
+	s.conf.Tailnets = nil
+	s.limits.total = maxConns // clients must not keep a prune out
+
+	for range 2 { // the second start finds what a killed one leaves
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() { done <- s.Run(ctx) }()
+
+		client := unixClient(s.conf.LocalSocket)
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			resp, err := client.Get("http://x/n/s/other/config")
+			require.NoError(c, err)
+			defer resp.Body.Close()
+			got, err := io.ReadAll(resp.Body)
+			require.NoError(c, err)
+			require.Equal(c, "config of s/other", string(got))
+		}, 10*time.Second, 10*time.Millisecond)
+
+		st, err := os.Stat(s.conf.LocalSocket)
+		require.NoError(t, err)
+		require.Equal(t, fs.FileMode(0o660), st.Mode().Perm())
+
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			resp, err := client.Get("http://x/metrics")
+			require.NoError(c, err)
+			defer resp.Body.Close()
+			got, err := io.ReadAll(resp.Body)
+			require.NoError(c, err)
+			require.Contains(c, string(got), `tsrestic_snapshot_arrival_timestamp_seconds{repo="mine",store="s",tailnet="n"}`)
+		}, 10*time.Second, 10*time.Millisecond)
+
+		// The server does not wait for the end of a prune.
+		held, err := client.Post("http://x/-/hold/n/s/mine", "", nil)
+		require.NoError(t, err)
+		require.Equal(t, 200, held.StatusCode)
+
+		client.CloseIdleConnections()
+		cancel()
+
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-time.After(stopTime / 2):
+			t.Fatal("waits for a hold")
+		}
+
+		_, err = io.Copy(io.Discard, held.Body)
+		require.NoError(t, err)
+		held.Body.Close()
+
+		ln, err := net.Listen("unix", s.conf.LocalSocket)
+		require.NoError(t, err)
+		ln.(*net.UnixListener).SetUnlinkOnClose(false)
+		require.ErrorIs(t, s.Run(t.Context()), errNotStale, "somebody listens")
+		ln.Close()
+
+		// Not asked is not refused.
+		require.ErrorIs(t, removeStale(ctx, s.conf.LocalSocket), context.Canceled)
+		require.FileExists(t, s.conf.LocalSocket)
+	}
+
+	// Configured by mistake.
+	s.conf.LocalSocket = filepath.Join(s.root, "s", "mine", "config")
+	require.ErrorIs(t, s.Run(t.Context()), errNotStale)
+	require.FileExists(t, s.conf.LocalSocket)
 }
 
 // TestStartFails has a tailnet whose key is missing. Nothing may answer then.

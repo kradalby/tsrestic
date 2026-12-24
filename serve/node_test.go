@@ -9,11 +9,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	"tailscale.com/client/local"
@@ -263,6 +265,90 @@ func TestTailnets(t *testing.T) {
 }
 
 func first(code int, _ string) int { return code }
+
+func TestRead(t *testing.T) {
+	eachBackend(t, func(t *testing.T, backend string) {
+		s := newSite(t, backend)
+		require.Equal(t, 200, s.add(t, "data", "0123456789"))
+
+		get := func(h http.Handler, method, path string, headers ...string) *httptest.ResponseRecorder {
+			req := httptest.NewRequestWithContext(t.Context(), method, path, nil)
+			for i := 0; i < len(headers); i += 2 {
+				req.Header.Set(headers[i], headers[i+1])
+			}
+
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			return rec
+		}
+
+		n, err := New(s.conf, prometheus.NewRegistry(), s.log)
+		require.NoError(t, err)
+		node, err := n.Node("n", s.tailnet)
+		require.NoError(t, err)
+
+		object := "/data/" + id("0123456789")
+
+		for prefix, h := range map[string]http.Handler{"/s/mine": node, "/n/s/mine": s.Local(nil)} {
+			rec := get(h, "GET", prefix+object, "Range", "bytes=2-4")
+			require.Equal(t, 206, rec.Code)
+			require.Equal(t, "234", rec.Body.String())
+
+			rec = get(h, "HEAD", prefix+object)
+			require.Equal(t, 200, rec.Code)
+			require.Equal(t, "10", rec.Header().Get("Content-Length"))
+
+			rec = get(h, "GET", prefix+"/data/", "Accept", listV2)
+			require.JSONEq(t, `[{"name":"`+id("0123456789")+`","size":10}]`, rec.Body.String())
+			require.Equal(t, listV2, rec.Header().Get("Content-Type"))
+
+			require.Equal(t, 400, get(h, "GET", prefix+"/data/").Code)
+			require.Equal(t, 403, get(h, "HEAD", prefix+"/data/", "Accept", listV2).Code)
+			require.Equal(t, 404, get(h, "GET", prefix+"/data/"+id("none")).Code)
+		}
+	})
+}
+
+// TestReadTrouble: what a backend cannot read is not missing, and what it
+// calls an empty list may be one that it could not finish.
+func TestReadTrouble(t *testing.T) {
+	eachBackend(t, func(t *testing.T, backend string) {
+		s := newSite(t, backend)
+		require.Equal(t, 200, s.add(t, "data", "x"))
+		require.NoError(t, os.Chmod(s.file("data", id("x")), 0))
+
+		srv := httptest.NewServer(s.Local(nil))
+		t.Cleanup(srv.Close)
+
+		local := &site{url: srv.URL, addr: srv.Listener.Addr().String()}
+		object, missing := "/data/"+id("x"), "/data/"+id("y")
+		faults := 1.0
+
+		// rest-server has its answer out before anyone can look at it.
+		want := 502
+		if backend == "disk" {
+			want = 0
+		}
+
+		request := func(path string) string { return "GET " + path + " HTTP/1.1\r\nHost: x\r\n\r\n" }
+		require.Equal(t, want, s.raw(t, request("/s/mine"+object)))
+		require.Equal(t, want, local.raw(t, request("/n/s/mine"+object)))
+		require.Equal(t, 404, first(s.do(t, http.MethodGet, "/s/mine"+missing, "")))
+		require.Equal(t, 404, first(s.do(t, http.MethodHead, "/s/mine"+missing, "")))
+		require.Equal(t, 404, first(local.do(t, http.MethodGet, "/n/s/mine"+missing, "")))
+
+		if backend == "disk" {
+			require.NoError(t, os.Remove(filepath.Join(s.root, "s", "mine", "locks")))
+			require.Equal(t, 502, first(s.do(t, http.MethodGet, "/s/mine/locks/", "")))
+			require.Equal(t, 502, first(local.do(t, http.MethodGet, "/n/s/mine/locks/", "")))
+
+			faults = 2
+		}
+
+		require.InDelta(t, faults, testutil.ToFloat64(s.metrics.rejects.WithLabelValues("n", "storage")), 0)
+	})
+}
 
 // TestReadFails: what goes wrong while reading is counted, and a part does not
 // pass for the whole.

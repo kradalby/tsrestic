@@ -1,0 +1,170 @@
+# callApp builds the package on the host's pkgs with the flake's pinned Go.
+{ callApp }:
+{
+  config,
+  lib,
+  pkgs,
+  utils,
+  ...
+}:
+let
+  cfg = config.services.tsrestic;
+
+  tailnets = cfg.settings.tailnets or { };
+  storePaths = lib.concatMap (t: lib.catAttrs "path" (lib.attrValues (t.stores or { }))) (
+    lib.attrValues tailnets
+  );
+
+  credential = tailnet: "tskey-${tailnet}";
+  settings = lib.recursiveUpdate cfg.settings {
+    tailnets = lib.mapAttrs (tailnet: _: {
+      auth_key_file = "/run/credentials/tsrestic.service/${credential tailnet}";
+    }) cfg.authKeyFiles;
+  };
+in
+{
+  imports = [ ./prune.nix ];
+
+  options.services.tsrestic = {
+    enable = lib.mkEnableOption "tsrestic, append-only restic repositories over Tailscale";
+
+    package = lib.mkOption {
+      type = lib.types.package;
+      default = callApp pkgs;
+      defaultText = lib.literalMD "tsrestic built on the host's nixpkgs with the flake's pinned Go";
+      description = "tsrestic package to use.";
+    };
+
+    settings = lib.mkOption {
+      inherit (pkgs.formats.json { }) type;
+      default = { };
+      example = lib.literalExpression ''
+        {
+          rclone_config = "/var/lib/tsrestic/rclone.conf";
+          tailnets.home = {
+            hostname = "restic";
+            cap = "example.com/cap/tsrestic";
+            stores = {
+              disk.path = "/storage/restic";
+              jotta.rclone = "Jotta:";
+            };
+          };
+        }
+      '';
+      description = ''
+        The configuration. A grant names a repository `<store>/<repo>`, and it is
+        served as `http://<hostname>/<store>/<repo>/`.
+
+        A store on disk needs an empty file `.tsrestic` in its directory, which
+        belongs to user restic. Make both by hand once the disk is mounted, and
+        never with tmpfiles: the file is how the service tells the disk from an
+        empty mount point.
+
+        Keep rclone_config in /var/lib/tsrestic: rclone writes renewed logins to
+        it.
+      '';
+    };
+
+    authKeyFiles = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.pathWith { inStore = false; });
+      default = { };
+      example = {
+        home = "/run/agenix/tsrestic-home-tskey";
+      };
+      description = "Tailscale auth key for each tailnet. systemd reads them as root.";
+    };
+  };
+
+  config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = lib.all (tailnet: tailnets ? ${tailnet}) (lib.attrNames cfg.authKeyFiles);
+        message = "services.tsrestic.authKeyFiles names a tailnet that settings.tailnets does not have.";
+      }
+    ];
+
+    # The same user as the rest-server module, which declares it only while it
+    # is enabled: either server can then read what the other one stored.
+    users.users.restic = {
+      group = "restic";
+      uid = config.ids.uids.restic;
+    };
+    users.groups.restic.gid = config.ids.gids.restic;
+
+    systemd.services.tsrestic = {
+      description = "Append-only restic repositories over Tailscale";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "network-online.target" ];
+      wants = [ "network-online.target" ];
+      # Wants, so that a disk that is gone does not take the other stores down.
+      # Its own answers 503.
+      unitConfig.WantsMountsFor = storePaths;
+      # One process joins tailnets of several owners, and the log of one is not
+      # for the others' Tailscale account.
+      environment.TS_NO_LOGS_NO_SUPPORT = lib.mkDefault "true";
+      # Uploads for a cloud wait there, and /tmp may be in memory.
+      environment.TMPDIR = "/var/cache/tsrestic";
+      # Below MemoryMax, so that Go collects before the kernel kills. Files that are
+      # not on the disk yet count there too, and Go does not see them.
+      environment.GOMEMLIMIT = lib.mkDefault "800MiB";
+
+      serviceConfig = {
+        # Room for the connections that serve/limit.go allows.
+        MemoryMax = lib.mkDefault "1G";
+        ExecStart = utils.escapeSystemdExecArgs [
+          (lib.getExe cfg.package)
+          "serve"
+          "--config"
+          (pkgs.writeText "tsrestic.hujson" (builtins.toJSON settings))
+        ];
+        LoadCredential = lib.mapAttrsToList (
+          tailnet: path: "${credential tailnet}:${path}"
+        ) cfg.authKeyFiles;
+        User = "restic";
+        Group = "restic";
+        StateDirectory = "tsrestic";
+        StateDirectoryMode = "0700";
+        CacheDirectory = "tsrestic";
+        CacheDirectoryMode = "0700";
+        RuntimeDirectory = "tsrestic";
+        UMask = "0077";
+        Restart = "always";
+        RestartSec = 5;
+        KillMode = "mixed";
+        # The server gives running requests a minute.
+        TimeoutStopSec = 90;
+
+        # "-", because one missing store must not stop the others.
+        ReadWritePaths = map (p: "-${p}") storePaths;
+        AmbientCapabilities = "";
+        CapabilityBoundingSet = "";
+        LockPersonality = true;
+        MemoryDenyWriteExecute = true;
+        NoNewPrivileges = true;
+        PrivateDevices = true;
+        PrivateTmp = true;
+        ProtectClock = true;
+        ProtectControlGroups = true;
+        ProtectHome = true;
+        ProtectHostname = true;
+        ProtectKernelLogs = true;
+        ProtectKernelModules = true;
+        ProtectKernelTunables = true;
+        ProtectProc = "invisible";
+        ProtectSystem = "strict";
+        RemoveIPC = true;
+        RestrictAddressFamilies = [
+          "AF_INET"
+          "AF_INET6"
+          "AF_NETLINK"
+          "AF_UNIX"
+        ];
+        RestrictNamespaces = true;
+        RestrictRealtime = true;
+        RestrictSUIDSGID = true;
+        SystemCallArchitectures = "native";
+        SystemCallFilter = "@system-service";
+      };
+    };
+  };
+}

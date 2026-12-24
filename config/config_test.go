@@ -26,6 +26,7 @@ const example = `
 {
   "local_socket":  "/run/tsrestic/local.sock",
   "rclone_config": "/var/lib/tsrestic/rclone.conf", // must be writable
+  "login_token_files": { "Jotta": "/run/credentials/tsrestic.service/jotta-Jotta" },
   "tailnets": {
     "home": {
       "hostname": "restic-tjoda",
@@ -49,7 +50,7 @@ const example = `
 `
 
 // generated is the example as builtins.toJSON writes it.
-const generated = `{"local_socket":"/run/tsrestic/local.sock","rclone_config":"/var/lib/tsrestic/rclone.conf","tailnets":{` +
+const generated = `{"local_socket":"/run/tsrestic/local.sock","login_token_files":{"Jotta":"/run/credentials/tsrestic.service/jotta-Jotta"},"rclone_config":"/var/lib/tsrestic/rclone.conf","tailnets":{` +
 	`"home":{"auth_key_file":"/run/credentials/tsrestic.service/tskey-home","cap":"example.com/cap/tsrestic","hostname":"restic-tjoda","ops":true,"stores":{"jotta":{"rclone":"Jotta:"},"tjoda":{"path":"/nowhere/restic"}}},` +
 	`"other":{"cap":"example.org/cap/tsrestic","control_url":"https://headscale.example.com","hostname":"restic-tjoda","stores":{"tjoda":{"path":"/nowhere/restic-other"}}}}}`
 
@@ -58,6 +59,9 @@ func TestLoad(t *testing.T) {
 		StateDir:     "/var/lib/tsrestic",
 		LocalSocket:  "/run/tsrestic/local.sock",
 		RcloneConfig: "/var/lib/tsrestic/rclone.conf",
+		LoginTokenFiles: map[string]string{
+			"Jotta": "/run/credentials/tsrestic.service/jotta-Jotta",
+		},
 		Tailnets: map[string]*Tailnet{
 			"home": {
 				Hostname:    "restic-tjoda",
@@ -225,6 +229,7 @@ func TestRefused(t *testing.T) {
 		"rclone alone":        {cloud, `"rclone_config": "/x",`, ""},
 		"config alone":        {disk, `{"tailnets"`, `{"rclone_config": "/x", "tailnets"`},
 		"relative config":     {cloud, "/x", "x"},
+		"login, no store":     {cloud, `{"rclone_config"`, `{"login_token_files": {"Jott": "/t"}, "rclone_config"`},
 		"no colon":            {cloud, "Jotta:a", "Jotta"},
 		"no section":          {cloud, "Jotta:a", ":a"},
 		"backend":             {cloud, "Jotta:a", ":jottacloud:"},

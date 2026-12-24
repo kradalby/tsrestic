@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -58,7 +61,7 @@ func run(m *testing.M) int {
 		panic(err)
 	}
 
-	if err := Setup(conf, slog.New(slog.DiscardHandler)); err != nil {
+	if err := Setup(conf, nil, slog.New(slog.DiscardHandler)); err != nil {
 		panic(err)
 	}
 
@@ -604,13 +607,13 @@ func TestSetup(t *testing.T) {
 
 	good := config.GetConfigPath()
 
-	t.Cleanup(func() { require.NoError(t, Setup(good, log)) })
+	t.Cleanup(func() { require.NoError(t, Setup(good, nil, log)) })
 
 	dir := t.TempDir()
 	conf := filepath.Join(dir, "rclone.conf")
 
-	require.ErrorIs(t, Setup(conf, log), os.ErrNotExist)
-	require.Error(t, Setup(dir, log), "a directory")
+	require.ErrorIs(t, Setup(conf, nil, log), os.ErrNotExist)
+	require.Error(t, Setup(dir, nil, log), "a directory")
 
 	require.NoError(t, os.WriteFile(conf, []byte("[remote]\ntype = memory\n"), 0o600))
 	link := filepath.Join(t.TempDir(), "rclone.conf")
@@ -621,13 +624,13 @@ func TestSetup(t *testing.T) {
 
 	// The link does not help: rclone writes where it points.
 	for _, path := range []string{conf, link} {
-		require.ErrorIs(t, Setup(path, log), os.ErrPermission)
+		require.ErrorIs(t, Setup(path, nil, log), os.ErrPermission)
 	}
 
 	// rclone would ask for the password.
 	require.NoError(t, os.Chmod(dir, 0o700))
 	require.NoError(t, os.WriteFile(conf, []byte("RCLONE_ENCRYPT_V0:\n"+strings.Repeat("AAAA", 20)+"\n"), 0o600))
-	require.ErrorContains(t, Setup(conf, log), "not allowed to ask")
+	require.ErrorContains(t, Setup(conf, nil, log), "not allowed to ask")
 }
 
 // TestLoginIsSaved: the next start needs the token that rclone got last.
@@ -687,4 +690,299 @@ func TestRepos(t *testing.T) {
 	f.list = errors.New("no network")
 	_, err := (&Store{login: r.login}).Repos(t.Context())
 	require.ErrorIs(t, err, f.list)
+}
+
+// loginToken is what the web page of Jotta gives out.
+func loginToken(password string) string {
+	return base64.RawURLEncoding.EncodeToString([]byte(
+		`{"username":"u","realm":"r","well_known_link":"http://id.test/well-known","auth_token":"` + password + `"}`))
+}
+
+// fakeJotta stands in for every host that rclone talks to, and knows one login
+// token at a time.
+type fakeJotta struct {
+	// valid is the login token that is not spent yet.
+	valid atomic.Value
+	// broken replaces the answer to a login token.
+	broken atomic.Pointer[http.HandlerFunc]
+	// tries counts the login tokens that arrived.
+	tries atomic.Int64
+	// lost are the logins that Jotta has ended.
+	lost sync.Map
+}
+
+func (f *fakeJotta) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	switch r.Host + r.URL.Path {
+	case "id.test/well-known":
+		io.WriteString(w, `{"token_endpoint":"http://id.test/token"}`)
+	case "id.test/token":
+		f.tries.Add(1)
+
+		if broken := f.broken.Load(); broken != nil {
+			(*broken)(w, r)
+
+			return
+		}
+
+		password := r.PostFormValue("password")
+		if r.PostFormValue("grant_type") != "password" || !f.valid.CompareAndSwap(password, "") {
+			w.WriteHeader(http.StatusUnauthorized)
+			io.WriteString(w, `{"error":"invalid_grant"}`)
+
+			return
+		}
+
+		fmt.Fprintf(w, `{"access_token":"access-%[1]s","refresh_token":"refresh-%[1]s","token_type":"Bearer","expires_in":3600}`, "by-"+strings.ToUpper(password))
+	case "api.jottacloud.com/account/v1/customer":
+		if _, lost := f.lost.Load(r.Header.Get("Authorization")); lost {
+			w.WriteHeader(http.StatusUnauthorized)
+
+			return
+		}
+
+		io.WriteString(w, `{"username":"u"}`)
+	default:
+		w.WriteHeader(http.StatusNotFound)
+	}
+}
+
+// newFakeJotta is the proxy of rclone, so that nothing reaches the real one.
+func newFakeJotta(t *testing.T) *fakeJotta {
+	t.Helper()
+
+	f := &fakeJotta{}
+	f.valid.Store("")
+
+	secure := httptest.NewTLSServer(f)
+	t.Cleanup(secure.Close)
+
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			f.ServeHTTP(w, r)
+
+			return
+		}
+
+		to, err := net.Dial("tcp", secure.Listener.Addr().String())
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+
+			return
+		}
+		defer to.Close()
+
+		from, _, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			return
+		}
+		defer from.Close()
+
+		io.WriteString(from, "HTTP/1.1 200 OK\r\n\r\n")
+
+		go io.Copy(to, from)
+
+		io.Copy(from, to)
+	}))
+	t.Cleanup(proxy.Close)
+
+	ci := fs.GetConfig(context.Background())
+	before := *ci
+	ci.HTTPProxy, ci.InsecureSkipVerify = proxy.URL, true
+
+	t.Cleanup(func() { ci.HTTPProxy, ci.InsecureSkipVerify = before.HTTPProxy, before.InsecureSkipVerify })
+
+	return f
+}
+
+// jottaStart is a start of the program on conf, with a login token if there is
+// one. It returns how a request logs in.
+func jottaStart(t *testing.T, conf, token string, log io.Writer) func(context.Context) error {
+	t.Helper()
+
+	files := map[string]string{}
+
+	if token != "" {
+		files["Jotta"] = filepath.Join(t.TempDir(), "token")
+		require.NoError(t, os.WriteFile(files["Jotta"], []byte(token+"\n"), 0o600))
+	}
+
+	loginsMu.Lock()
+	delete(logins, "Jotta")
+	loginsMu.Unlock()
+
+	good := config.GetConfigPath()
+
+	t.Cleanup(func() { require.NoError(t, Setup(good, nil, slog.New(slog.DiscardHandler))) })
+	require.NoError(t, Setup(conf, files, slog.New(slog.NewTextHandler(log, &slog.HandlerOptions{Level: slog.LevelDebug}))))
+
+	s, err := Open("Jotta:")
+	require.NoError(t, err)
+
+	return func(ctx context.Context) error {
+		_, err := s.login.open(ctx)
+
+		return err
+	}
+}
+
+func TestLoginToken(t *testing.T) {
+	jotta := newFakeJotta(t)
+	conf := filepath.Join(t.TempDir(), "rclone.conf")
+
+	var log bytes.Buffer
+
+	saved := func() string {
+		t.Helper()
+
+		got, err := os.ReadFile(conf)
+		require.NoError(t, err)
+		require.NotContains(t, string(got)+log.String(), "geheim")
+		require.NotContains(t, string(got)+log.String(), loginToken("geheim-1"))
+
+		return string(got)
+	}
+
+	jotta.valid.Store("geheim-1")
+
+	open := jottaStart(t, conf, loginToken("geheim-1"), &log)
+	require.Zero(t, jotta.tries.Load(), "at start")
+	require.NoError(t, open(t.Context()))
+	require.Contains(t, saved(), "refresh-by-GEHEIM-1")
+
+	st, err := os.Stat(conf)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o600), st.Mode())
+
+	// It is spent now, and nobody asks whether it still works.
+	for _, token := range []string{loginToken("geheim-1"), ""} {
+		require.NoError(t, jottaStart(t, conf, token, &log)(t.Context()))
+		require.EqualValues(t, 1, jotta.tries.Load())
+	}
+
+	// Jotta ends the login. A new token is all it takes, and the repositories
+	// stay where they are.
+	jotta.lost.Store("Bearer access-by-GEHEIM-1", true)
+	config.FileSetValue("Jotta", "mountpoint", "Other")
+	config.SaveConfig()
+
+	require.ErrorIs(t, jottaStart(t, conf, loginToken("geheim-1"), &log)(t.Context()), ErrUnavailable)
+
+	jotta.valid.Store("geheim-2")
+	require.NoError(t, jottaStart(t, conf, loginToken("geheim-2"), &log)(t.Context()))
+	require.Contains(t, saved(), "refresh-by-GEHEIM-2")
+	require.NotContains(t, saved(), "GEHEIM-1")
+	require.Regexp(t, `mountpoint += Other`, saved())
+	require.EqualValues(t, 2, jotta.tries.Load())
+
+	// A spent one, as with a login by hand, does not cost the login.
+	require.NoError(t, jottaStart(t, conf, loginToken("geheim-1"), &log)(t.Context()))
+	require.Contains(t, saved(), "refresh-by-GEHEIM-2")
+}
+
+func TestLoginTokenRefused(t *testing.T) {
+	jotta := newFakeJotta(t)
+	conf := filepath.Join(t.TempDir(), "rclone.conf")
+
+	var log bytes.Buffer
+
+	// As after the loss of the state.
+	open := jottaStart(t, conf, loginToken("geheim-1"), &log)
+
+	for range 3 {
+		err := open(t.Context())
+		require.ErrorIs(t, err, ErrUnavailable)
+		require.ErrorContains(t, err, "make a new one")
+		require.NotContains(t, err.Error()+log.String(), "geheim")
+	}
+
+	// Jotta may lock an account that is wrong too often.
+	require.EqualValues(t, 1, jotta.tries.Load())
+
+	got, err := os.ReadFile(conf)
+	require.NoError(t, err)
+	require.Equal(t, "[Jotta]\ntype = jottacloud", strings.TrimSpace(string(got)))
+}
+
+// TestLoginTokenRetried: what does not spend the token does not give up on it,
+// and leaves nothing that passes for a login.
+func TestLoginTokenRetried(t *testing.T) {
+	jotta := newFakeJotta(t)
+
+	for name, broken := range map[string]http.HandlerFunc{
+		"unavailable": func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) },
+		"cut off":     func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) },
+		"no login":    func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, `{}`) },
+		"no refresh": func(w http.ResponseWriter, _ *http.Request) {
+			io.WriteString(w, `{"access_token":"a","expires_in":3600}`)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			conf := filepath.Join(t.TempDir(), "rclone.conf")
+			open := jottaStart(t, conf, loginToken("geheim"), io.Discard)
+
+			jotta.valid.Store("geheim")
+			jotta.broken.Store(&broken)
+			require.ErrorIs(t, open(t.Context()), ErrUnavailable)
+
+			got, err := os.ReadFile(conf)
+			require.NoError(t, err)
+			require.NotContains(t, string(got), "token")
+
+			jotta.broken.Store(nil)
+			require.NoError(t, open(t.Context()))
+		})
+	}
+}
+
+// TestLoginTokenOutlivesRequest: the answer to a spent token comes only once.
+func TestLoginTokenOutlivesRequest(t *testing.T) {
+	jotta := newFakeJotta(t)
+	conf := filepath.Join(t.TempDir(), "rclone.conf")
+	open := jottaStart(t, conf, loginToken("geheim"), io.Discard)
+	ctx, cancel := context.WithCancel(t.Context())
+
+	hangUp := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cancel()
+		jotta.broken.Store(nil)
+		jotta.ServeHTTP(w, r)
+	})
+
+	jotta.valid.Store("geheim")
+	jotta.broken.Store(&hangUp)
+	require.NoError(t, open(ctx))
+
+	got, err := os.ReadFile(conf)
+	require.NoError(t, err)
+	require.Contains(t, string(got), "refresh-by-GEHEIM")
+}
+
+// TestLoginTokenNotSpent: a login that cannot be saved is not worth a token.
+func TestLoginTokenNotSpent(t *testing.T) {
+	jotta := newFakeJotta(t)
+	dir := t.TempDir()
+	open := jottaStart(t, filepath.Join(dir, "rclone.conf"), loginToken("geheim"), io.Discard)
+
+	jotta.valid.Store("geheim")
+	require.NoError(t, os.Chmod(dir, 0o500))
+	t.Cleanup(func() { os.Chmod(dir, 0o700) })
+	require.ErrorIs(t, open(t.Context()), os.ErrPermission)
+	require.Zero(t, jotta.tries.Load())
+
+	require.NoError(t, os.Chmod(dir, 0o700))
+	require.NoError(t, open(t.Context()))
+}
+
+func TestLoginTokenSetup(t *testing.T) {
+	log := slog.New(slog.DiscardHandler)
+	good := config.GetConfigPath()
+
+	t.Cleanup(func() { require.NoError(t, Setup(good, nil, log)) })
+
+	dir := t.TempDir()
+	conf, token := filepath.Join(dir, "rclone.conf"), filepath.Join(dir, "token")
+
+	require.NoError(t, os.WriteFile(conf, []byte("[remote]\ntype = memory\n"), 0o600))
+	require.ErrorIs(t, Setup(conf, map[string]string{"remote": token}, log), os.ErrNotExist)
+	require.NoError(t, os.WriteFile(token, []byte("x"), 0o600))
+	require.ErrorContains(t, Setup(conf, map[string]string{"remote": token}, log), "memory")
 }

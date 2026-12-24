@@ -71,7 +71,7 @@ func run(m *testing.M) int {
 	if err := errors.Join(
 		os.WriteFile(conf, nil, 0o600),
 		os.WriteFile(password, []byte("geheim"), 0o600),
-		remote.Setup(conf, slog.New(slog.DiscardHandler)),
+		remote.Setup(conf, nil, slog.New(slog.DiscardHandler)),
 		// For restic as a client, and for options in a child.
 		os.Setenv("RESTIC_PASSWORD_FILE", password),
 		os.Setenv("RESTIC_CACHE_DIR", filepath.Join(dir, "cache")),

@@ -33,8 +33,11 @@ type Config struct {
 	LocalSocket string `koanf:"local_socket"`
 	// RcloneConfig is the configuration file of rclone, which writes renewed
 	// logins back to it.
-	RcloneConfig string              `koanf:"rclone_config"`
-	Tailnets     map[string]*Tailnet `koanf:"tailnets"`
+	RcloneConfig string `koanf:"rclone_config"`
+	// LoginTokenFiles has a file with a personal login token of Jottacloud for
+	// sections of RcloneConfig. They are read at every start, and used once.
+	LoginTokenFiles map[string]string   `koanf:"login_token_files"`
+	Tailnets        map[string]*Tailnet `koanf:"tailnets"`
 }
 
 // Tailnet is one tsnet node, with the stores that its callers can reach. Whoever
@@ -190,6 +193,12 @@ func (c *Config) check() error {
 
 	if (len(cloud) > 0) != (c.RcloneConfig != "") {
 		return errors.New("rclone_config goes with a store that has rclone")
+	}
+
+	for section := range c.LoginTokenFiles {
+		if !slices.ContainsFunc(cloud, func(r root) bool { return within(r.path, section) }) {
+			return fmt.Errorf("login_token_files has %q, which no store uses", section)
+		}
 	}
 
 	for _, roots := range [][]root{disk, cloud} {

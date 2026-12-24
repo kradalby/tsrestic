@@ -84,7 +84,7 @@ func newServeCmd(stderr io.Writer) *ff.Command {
 			}
 
 			if conf.RcloneConfig != "" {
-				if err := remote.Setup(conf.RcloneConfig, log); err != nil { //nolint:contextcheck // rclone is configured outside of any
+				if err := remote.Setup(conf.RcloneConfig, conf.LoginTokenFiles, log); err != nil { //nolint:contextcheck // rclone is configured outside of any
 					return err
 				}
 			}

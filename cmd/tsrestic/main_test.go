@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -51,20 +52,25 @@ func TestPruneExit(t *testing.T) {
 		answer string
 		args   []string
 		code   int
+		asked  int64
+		says   string
 	}{
-		"stalls":          {stalls, []string{"--timeout", "1s", "--password-file", password, url}, 1},
-		"endless":         {prune.Done + "\n", []string{"--password-file", "/dev/stdin", url}, 1},
-		"done":            {prune.Done + "\n", []string{"--password-file", password, url}, 0},
-		"failed":          {"no\n", []string{"--password-file", password, url}, 1},
-		"no password":     {prune.Done + "\n", []string{url}, 1},
-		"no such file":    {prune.Done + "\n", []string{"--password-file", password + "x", url}, 1},
-		"no repository":   {prune.Done + "\n", []string{"--password-file", password}, 1},
-		"two of them":     {prune.Done + "\n", []string{"--password-file", password, url, url}, 1},
-		"rules of client": {prune.Done + "\n", []string{"--password-file", password, url, "--keep-daily=1"}, 1},
+		"stalls":          {stalls, []string{"--timeout", "3s", "--password-file", password, url}, 1, 1, context.DeadlineExceeded.Error()},
+		"endless":         {prune.Done + "\n", []string{"--password-file", "/dev/stdin", url}, 1, 0, prune.ErrPassword.Error()},
+		"done":            {prune.Done + "\n", []string{"--password-file", password, url}, 0, 1, prune.Done},
+		"failed":          {"no\n", []string{"--password-file", password, url}, 1, 1, prune.ErrFailed.Error()},
+		"no password":     {prune.Done + "\n", []string{url}, 1, 0, errPruneArgs.Error()},
+		"no such file":    {prune.Done + "\n", []string{"--password-file", password + "x", url}, 1, 0, "no such file"},
+		"no repository":   {prune.Done + "\n", []string{"--password-file", password}, 1, 0, errPruneArgs.Error()},
+		"two of them":     {prune.Done + "\n", []string{"--password-file", password, url, url}, 1, 0, errPruneArgs.Error()},
+		"rules of client": {prune.Done + "\n", []string{"--password-file", password, url, "--keep-daily=1"}, 1, 0, errPruneArgs.Error()},
 	} {
 		t.Run(name, func(t *testing.T) {
+			var asked atomic.Int64
+
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				io.Copy(io.Discard, r.Body)
+				asked.Add(1)
 
 				if tt.answer == stalls {
 					<-r.Context().Done()
@@ -88,7 +94,41 @@ func TestPruneExit(t *testing.T) {
 			out, err := cmd.CombinedOutput()
 			t.Logf("%v\n%s", err, out)
 			require.Equal(t, tt.code, cmd.ProcessState.ExitCode())
+			require.Equal(t, tt.asked, asked.Load())
+			require.Contains(t, string(out), tt.says)
 			require.NotContains(t, string(out), "geheim")
 		})
 	}
+}
+
+// TestNobodyReads: the command ends in time, though its output is stuck.
+func TestNobodyReads(t *testing.T) {
+	password := filepath.Join(t.TempDir(), "password")
+	require.NoError(t, os.WriteFile(password, []byte("geheim"), 0o600))
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		io.WriteString(w, strings.Repeat("a line\n", 1<<17))
+		<-r.Context().Done()
+	}))
+	t.Cleanup(srv.Close)
+
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	t.Cleanup(func() { r.Close(); w.Close() })
+
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, os.Args[0], "prune", "--timeout", "3s", "--password-file", password, srv.URL+"/disk/web")
+	cmd.Env = append(os.Environ(), mainEnv+"=1")
+	cmd.Stdout, cmd.Stderr = w, w
+	require.Error(t, cmd.Run())
+	require.Equal(t, 1, cmd.ProcessState.ExitCode())
+	require.NoError(t, w.Close())
+
+	out, err := io.ReadAll(r)
+	require.NoError(t, err)
+	require.Contains(t, string(out), "a line\n")
+	require.NotContains(t, string(out), context.DeadlineExceeded.Error(), "there was room left")
 }

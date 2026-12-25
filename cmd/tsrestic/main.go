@@ -35,6 +35,8 @@ func main() {
 	stop()
 
 	if err != nil {
+		// Whoever reads it may hang.
+		time.AfterFunc(time.Second, func() { os.Exit(1) })
 		fmt.Fprintln(os.Stderr, "tsrestic:", err)
 		os.Exit(1)
 	}
@@ -131,7 +133,17 @@ func newPruneCmd() *ff.Command {
 			ctx, cancel := context.WithTimeout(ctx, *timeout)
 			defer cancel()
 
-			return prune.Ask(ctx, args[0], password, os.Stdout)
+			done := make(chan error, 1)
+
+			go func() { done <- prune.Ask(ctx, args[0], password, os.Stdout) }()
+
+			select {
+			case err := <-done:
+				return err
+			case <-ctx.Done():
+				// Nothing else ends a write that nobody reads.
+				return fmt.Errorf("%w: %w", prune.ErrCutOff, ctx.Err())
+			}
 		},
 	}
 }

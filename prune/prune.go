@@ -121,6 +121,11 @@ func Ask(ctx context.Context, repo string, password []byte, out io.Writer) error
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusSwitchingProtocols {
+		// What follows is no text, and no deadline ends a read of it.
+		return fmt.Errorf("%w: %s", ErrRefused, resp.Status)
+	}
+
 	if resp.StatusCode != http.StatusOK {
 		// The text may never come.
 		defer time.AfterFunc(acceptTime, func() { cancel(ErrSilent) }).Stop()

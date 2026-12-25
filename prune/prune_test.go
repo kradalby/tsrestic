@@ -150,12 +150,17 @@ func TestConsent(t *testing.T) {
 func TestRefusalStalls(t *testing.T) {
 	setAcceptTimeForTesting(t, time.Second)
 
-	start := time.Now()
-	sent, err := call(t, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 3\r\n\r\nno")
-	require.Less(t, time.Since(start), 8*time.Second, "the server hung up first")
-	require.ErrorIs(t, err, ErrRefused)
-	require.ErrorContains(t, err, "502 Bad Gateway: no")
-	require.Equal(t, "100-continue", sent)
+	for answer, want := range map[string]string{
+		"502 Bad Gateway\r\nContent-Length: 3\r\n\r\nno":                         "502 Bad Gateway: no",
+		"101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\nno": "101 Switching Protocols",
+	} {
+		start := time.Now()
+		sent, err := call(t, "HTTP/1.1 "+answer)
+		require.Less(t, time.Since(start), 8*time.Second, "the server hung up first")
+		require.ErrorIs(t, err, ErrRefused)
+		require.ErrorContains(t, err, want)
+		require.Equal(t, "100-continue", sent)
+	}
 }
 
 func setAcceptTimeForTesting(t *testing.T, d time.Duration) {
@@ -184,8 +189,10 @@ func TestSilence(t *testing.T) {
 
 	require.ErrorIs(t, Ask(ctx, "https://"+ln.Addr().String()+"/disk/web", []byte("geheim"), io.Discard), ErrSilent)
 
+	require.NoError(t, ln.(*net.TCPListener).SetDeadline(time.Now().Add(10*time.Second)))
+
 	conn, err := ln.Accept()
-	require.NoError(t, err)
+	require.NoError(t, err, "the client never came")
 	defer conn.Close()
 
 	conn.SetReadDeadline(time.Now().Add(10 * time.Second))

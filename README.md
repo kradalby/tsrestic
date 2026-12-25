@@ -120,6 +120,7 @@ tsrestic prune --password-file /run/agenix/restic-web https://restic.example.ts.
 It prints what the server does. The exit code is 0 only if all went well. HTTPS needs the
 full name of the server, and its first call may fail while the certificate is made. The
 password leaves the client only once the server accepts the call, for which it has 2 minutes.
+After `--timeout`, 25 hours by default, the client gives up.
 
 The server has the rules. A repository without any is never pruned:
 
@@ -172,7 +173,6 @@ systemd.services.restic-prune = {
     Type = "oneshot";
     ExecStart = "${pkgs.tsrestic}/bin/tsrestic prune --password-file %d/password https://restic.example.ts.net/disk/web";
     LoadCredential = "password:/run/agenix/restic-web";
-    TimeoutStartSec = "25h"; # the server ends a run after 24
     Restart = "on-failure";
     RestartSec = "40min"; # by then a lock that a crash left is old enough to remove
   };

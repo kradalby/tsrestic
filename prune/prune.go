@@ -13,6 +13,7 @@ import (
 	"net/http/httptrace"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -45,6 +46,21 @@ var (
 	ErrFailed = errors.New("the prune failed")
 )
 
+// consented is a body that nobody can read ahead of the consent of the server.
+type consented struct {
+	io.Reader
+
+	given *atomic.Bool
+}
+
+func (c consented) Read(p []byte) (int, error) {
+	if !c.given.Load() {
+		return 0, ErrSilent
+	}
+
+	return c.Reader.Read(p)
+}
+
 // Ask sends the password of the repository to its server, and copies to out what
 // the server says until it is done.
 func Ask(ctx context.Context, repo string, password []byte, out io.Writer) error {
@@ -68,12 +84,20 @@ func Ask(ctx context.Context, repo string, password []byte, out io.Writer) error
 	// let the timer of the client try again.
 	silent := time.AfterFunc(acceptTime, func() { cancel(ErrSilent) })
 
-	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{Got100Continue: func() { silent.Stop() }})
+	var given atomic.Bool
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(password))
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{Got100Continue: func() {
+		if silent.Stop() {
+			given.Store(true)
+		}
+	}})
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), consented{bytes.NewReader(password), &given})
 	if err != nil {
 		return fmt.Errorf("asking for a prune: %w", err)
 	}
+
+	req.ContentLength = int64(len(password))
 
 	// The password leaves only once the server wants it. Without Close, net/http
 	// sends it after a refusal too, to use the connection again.
@@ -81,11 +105,13 @@ func Ask(ctx context.Context, repo string, password []byte, out io.Writer) error
 
 	req.Close = true
 
-	// The bare transport takes no proxy and follows no redirect. It sends the
-	// password unasked after ExpectContinueTimeout, which silent is ahead of.
+	// The bare transport takes no proxy and follows no redirect. After
+	// ExpectContinueTimeout it asks for the body all the same, and gets none.
 	transport := &http.Transport{ExpectContinueTimeout: 2 * acceptTime, Protocols: new(http.Protocols)}
 	// HTTP/2 has rules of its own for all this.
 	transport.Protocols.SetHTTP1(true)
+	// A dial goes on without its request.
+	defer transport.CloseIdleConnections()
 
 	resp, err := transport.RoundTrip(req)
 	silent.Stop()
@@ -96,6 +122,9 @@ func Ask(ctx context.Context, repo string, password []byte, out io.Writer) error
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
+		// The text may never come.
+		defer time.AfterFunc(acceptTime, func() { cancel(ErrSilent) }).Stop()
+
 		text, _ := io.ReadAll(io.LimitReader(resp.Body, 1000))
 
 		return fmt.Errorf("%w: %s: %s", ErrRefused, resp.Status, bytes.TrimSpace(text))

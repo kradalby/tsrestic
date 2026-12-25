@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/peterbourgon/ff/v4"
 	"github.com/peterbourgon/ff/v4/ffhelp"
@@ -103,6 +104,7 @@ func newServeCmd(stderr io.Writer) *ff.Command {
 func newPruneCmd() *ff.Command {
 	flags := ff.NewFlagSet("prune")
 	path := flags.StringLong("password-file", "", "file with the password of the repository")
+	timeout := flags.DurationLong("timeout", 25*time.Hour, "time to wait for the end: the server gives up after 24h")
 
 	return &ff.Command{
 		Name:      "prune",
@@ -114,10 +116,20 @@ func newPruneCmd() *ff.Command {
 				return errPruneArgs
 			}
 
-			password, err := os.ReadFile(*path)
+			file, err := os.Open(*path)
 			if err != nil {
 				return fmt.Errorf("reading the password: %w", err)
 			}
+			defer file.Close()
+
+			// Of a wrong file no more than it takes to refuse it.
+			password, err := io.ReadAll(io.LimitReader(file, prune.MaxPassword+1))
+			if err != nil {
+				return fmt.Errorf("reading the password: %w", err)
+			}
+
+			ctx, cancel := context.WithTimeout(ctx, *timeout)
+			defer cancel()
 
 			return prune.Ask(ctx, args[0], password, os.Stdout)
 		},

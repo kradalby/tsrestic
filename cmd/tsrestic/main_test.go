@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -34,11 +37,23 @@ func TestPruneExit(t *testing.T) {
 
 	const url = "URL"
 
+	// More than a password may be, from something that never ends.
+	endless, in, err := os.Pipe()
+	require.NoError(t, err)
+	t.Cleanup(func() { endless.Close(); in.Close() })
+
+	_, err = in.Write(bytes.Repeat([]byte("x"), prune.MaxPassword+1))
+	require.NoError(t, err)
+
+	const stalls = "stalls"
+
 	for name, tt := range map[string]struct {
 		answer string
 		args   []string
 		code   int
 	}{
+		"stalls":          {stalls, []string{"--timeout", "1s", "--password-file", password, url}, 1},
+		"endless":         {prune.Done + "\n", []string{"--password-file", "/dev/stdin", url}, 1},
 		"done":            {prune.Done + "\n", []string{"--password-file", password, url}, 0},
 		"failed":          {"no\n", []string{"--password-file", password, url}, 1},
 		"no password":     {prune.Done + "\n", []string{url}, 1},
@@ -50,6 +65,11 @@ func TestPruneExit(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				io.Copy(io.Discard, r.Body)
+
+				if tt.answer == stalls {
+					<-r.Context().Done()
+				}
+
 				io.WriteString(w, tt.answer)
 			}))
 			t.Cleanup(srv.Close)
@@ -59,7 +79,11 @@ func TestPruneExit(t *testing.T) {
 				args = append(args, strings.Replace(arg, url, srv.URL+"/disk/web", 1))
 			}
 
-			cmd := exec.CommandContext(t.Context(), os.Args[0], args...)
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+
+			cmd := exec.CommandContext(ctx, os.Args[0], args...)
+			cmd.Stdin = endless
 			cmd.Env = append(os.Environ(), mainEnv+"=1")
 			out, err := cmd.CombinedOutput()
 			t.Logf("%v\n%s", err, out)

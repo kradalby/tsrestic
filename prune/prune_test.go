@@ -87,25 +87,36 @@ func call(t *testing.T, answer string) (sent string, err error) {
 		}
 		defer conn.Close()
 
+		// A client that keeps the connection has said all by then.
+		conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+
 		r := bufio.NewReader(conn)
 
 		req, err := http.ReadRequest(r)
 		if err != nil {
+			rest <- err.Error()
+
 			return
 		}
 
 		io.WriteString(conn, answer)
 
-		// A client that keeps the connection has said all by then.
-		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-
 		after, _ := io.ReadAll(r)
 		rest <- req.Header.Get("Expect") + string(after)
 	}()
 
-	err = Ask(t.Context(), "http://"+ln.Addr().String()+"/disk/web", []byte("geheim"), io.Discard)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
 
-	return <-rest, err
+	err = Ask(ctx, "http://"+ln.Addr().String()+"/disk/web", []byte("geheim"), io.Discard)
+
+	select {
+	case sent = <-rest:
+	case <-time.After(20 * time.Second):
+		require.Fail(t, "the server saw no request")
+	}
+
+	return sent, err
 }
 
 // TestRefusedKeepsPassword: a server that does not ask for the password never
@@ -119,6 +130,34 @@ func TestRefusedKeepsPassword(t *testing.T) {
 	}
 }
 
+// TestConsent: net/http asks for the body after a time without any consent, too.
+func TestConsent(t *testing.T) {
+	var given atomic.Bool
+
+	body := consented{strings.NewReader("geheim"), &given}
+	got, err := io.ReadAll(body)
+	require.ErrorIs(t, err, ErrSilent)
+	require.Empty(t, got)
+
+	given.Store(true)
+
+	got, err = io.ReadAll(body)
+	require.NoError(t, err)
+	require.Equal(t, "geheim", string(got))
+}
+
+// TestRefusalStalls: the text of a refusal may never come.
+func TestRefusalStalls(t *testing.T) {
+	setAcceptTimeForTesting(t, time.Second)
+
+	start := time.Now()
+	sent, err := call(t, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 3\r\n\r\nno")
+	require.Less(t, time.Since(start), 8*time.Second, "the server hung up first")
+	require.ErrorIs(t, err, ErrRefused)
+	require.ErrorContains(t, err, "502 Bad Gateway: no")
+	require.Equal(t, "100-continue", sent)
+}
+
 func setAcceptTimeForTesting(t *testing.T, d time.Duration) {
 	t.Helper()
 
@@ -129,13 +168,13 @@ func setAcceptTimeForTesting(t *testing.T, d time.Duration) {
 }
 
 func TestSilence(t *testing.T) {
-	setAcceptTimeForTesting(t, 100*time.Millisecond)
+	setAcceptTimeForTesting(t, time.Second)
 
 	sent, err := call(t, "")
 	require.ErrorIs(t, err, ErrSilent)
 	require.Equal(t, "100-continue", sent)
 
-	// Nothing accepts here, so TLS never starts.
+	// Nothing answers here, so TLS never starts.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer ln.Close()
@@ -145,10 +184,19 @@ func TestSilence(t *testing.T) {
 
 	require.ErrorIs(t, Ask(ctx, "https://"+ln.Addr().String()+"/disk/web", []byte("geheim"), io.Discard), ErrSilent)
 
+	conn, err := ln.Accept()
+	require.NoError(t, err)
+	defer conn.Close()
+
+	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+
+	_, err = io.Copy(io.Discard, conn)
+	require.NoError(t, err, "the client does not hang up")
+
 	// A run takes as long as it takes.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		io.Copy(io.Discard, r.Body)
-		<-time.After(3 * acceptTime)
+		<-time.After(2 * acceptTime)
 		io.WriteString(w, Done+"\n")
 	}))
 	t.Cleanup(srv.Close)

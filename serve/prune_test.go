@@ -764,6 +764,35 @@ func TestSnapshotGone(t *testing.T) {
 	require.Len(t, s.started(t), 1)
 }
 
+// TestJunkSnapshots: a client adds snapshots with times that the server cannot
+// doubt. They fill every count, and a window keeps the good ones all the same.
+func TestJunkSnapshots(t *testing.T) {
+	for _, tt := range []struct {
+		rules []string
+		left  int
+	}{
+		// config refuses this one.
+		{[]string{"--keep-daily=2"}, 0},
+		{[]string{"--keep-daily=2", "--keep-within=7d"}, len(fiveAges)},
+	} {
+		s := newPruneSite(t, "disk")
+		src := s.fill(t, "mine", fiveAges...)
+		good := s.snapshots(t)
+		s.keep("mine", tt.rules...)
+
+		// Never on the same day.
+		for _, ahead := range []time.Duration{20 * time.Hour, 46 * time.Hour} {
+			s.must(t, "mine", "backup", "--time", time.Now().Add(ahead).Format(time.DateTime), src)
+		}
+
+		_, err := s.prune(t)
+		require.NoError(t, err)
+
+		left := slices.DeleteFunc(s.snapshots(t), func(id string) bool { return !slices.Contains(good, id) })
+		require.Len(t, left, tt.left, tt.rules)
+	}
+}
+
 // setForTesting changes a limit until the end of the test.
 func setForTesting[T any](t *testing.T, limit *T, value T) {
 	t.Helper()

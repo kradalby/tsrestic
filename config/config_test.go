@@ -37,7 +37,7 @@ const example = `
           "path": "/nowhere/restic",
           "prune": {
             "web": { "keep": ["--keep-daily=7", "--keep-within=14d"] },
-            "db": { "keep": ["--keep-weekly=5"] },
+            "db": { "keep": ["--keep-within=1m"] },
           },
         },
         "jotta": { "rclone": "Jotta:" },
@@ -57,7 +57,7 @@ const example = `
 
 // generated is the example as builtins.toJSON writes it.
 const generated = `{"login_token_files":{"Jotta":"/run/credentials/tsrestic.service/jotta-Jotta"},"rclone_config":"/var/lib/tsrestic/rclone.conf","tailnets":{` +
-	`"home":{"auth_key_file":"/run/credentials/tsrestic.service/tskey-home","cap":"example.com/cap/tsrestic","hostname":"restic-tjoda","ops":true,"stores":{"jotta":{"rclone":"Jotta:"},"tjoda":{"path":"/nowhere/restic","prune":{"db":{"keep":["--keep-weekly=5"]},"web":{"keep":["--keep-daily=7","--keep-within=14d"]}}}}},` +
+	`"home":{"auth_key_file":"/run/credentials/tsrestic.service/tskey-home","cap":"example.com/cap/tsrestic","hostname":"restic-tjoda","ops":true,"stores":{"jotta":{"rclone":"Jotta:"},"tjoda":{"path":"/nowhere/restic","prune":{"db":{"keep":["--keep-within=1m"]},"web":{"keep":["--keep-daily=7","--keep-within=14d"]}}}}},` +
 	`"other":{"cap":"example.org/cap/tsrestic","control_url":"https://headscale.example.com","hostname":"restic-tjoda","prune_https":false,"stores":{"tjoda":{"path":"/nowhere/restic-other"}}}}}`
 
 func TestLoad(t *testing.T) {
@@ -77,7 +77,7 @@ func TestLoad(t *testing.T) {
 				Stores: map[string]*Store{
 					"tjoda": {Path: "/nowhere/restic", Prune: map[string]*Prune{
 						"web": {Keep: []string{"--keep-daily=7", "--keep-within=14d"}},
-						"db":  {Keep: []string{"--keep-weekly=5"}},
+						"db":  {Keep: []string{"--keep-within=1m"}},
 					}},
 					"jotta": {Rclone: "Jotta:"},
 				},
@@ -207,15 +207,27 @@ func TestKeep(t *testing.T) {
 	check := func(keep ...string) error { return (&Prune{Keep: keep}).check("mine") }
 
 	for _, rule := range []string{
-		"--keep-hourly=24", "--keep-daily=7", "--keep-weekly=5", "--keep-monthly=12", "--keep-yearly=75",
-		"--keep-within=14d", "--keep-within=1y5m7d2h", "--keep-within-hourly=2d", "--keep-within-daily=7d",
-		"--keep-within-weekly=1m", "--keep-within-monthly=1y", "--keep-within-yearly=75y",
+		"--keep-hourly=24", "--keep-daily=7", "--keep-weekly=5", "--keep-monthly=12", "--keep-yearly=75", "--keep-daily=0",
+		"--keep-within-hourly=2d", "--keep-within-daily=7d", "--keep-within-weekly=1m", "--keep-within-monthly=1y",
+		"--keep-within-yearly=75y",
 	} {
-		require.NoError(t, check(rule), rule)
+		require.NoError(t, check(rule, "--keep-within=14d"), rule)
+		require.NoError(t, check("--keep-within=14d", rule), rule)
+		require.ErrorContains(t, check(rule), "no --keep-within", rule)
 	}
 
-	for _, keep := range [][]string{
-		{},
+	for within, ok := range map[string]bool{
+		"7d": true, "168h": true, "6d24h": true, "1m": true, "1y": true, "0y1m0d": true, "1y5m7d2h": true, "0014d": true,
+		"0d": false, "6d": false, "6d23h": false, "167h": false, "0y0m6d": false,
+		// No units of restic, or two of which it takes the last.
+		"2w": false, "14": false, "": false, "-14d": false, "14d1d": false, "7d1m": false, "1m0m": false,
+		// restic would overflow.
+		"999999999999999d": false,
+	} {
+		require.Equal(t, ok, check("--keep-within="+within) == nil, within)
+	}
+
+	for _, rules := range [][]string{
 		{""},
 		{"--keep-last=3"},
 		{"--keep-tag=x"},
@@ -225,8 +237,7 @@ func TestKeep(t *testing.T) {
 		{"--keep-daily=-1"},
 		{"--keep-daily=unlimited"},
 		{"--keep-daily="},
-		{"--keep-within=14"},
-		{"--keep-within="},
+		{"--keep-within-daily="},
 		{"--keep-within-last=3d"},
 		{"--keep-daily=7\n"},
 		{"--keep-daily=7 --keep-last=3"},
@@ -234,10 +245,14 @@ func TestKeep(t *testing.T) {
 		{"--unsafe-allow-remove-all"},
 		{"0123abcd"},
 		{"--keep-daily=7", "--keep-last=3"},
-		{"--keep-daily=7", "0123abcd"},
+		{"--keep-daily=30", "--keep-daily=1"},
+		{"--keep-daily=1", "--keep-daily=30"},
+		{"--keep-within=7d"},
 	} {
-		require.Error(t, check(keep...), keep)
+		require.Error(t, check(append(rules, "--keep-within=14d")...), rules)
 	}
+
+	require.Error(t, check())
 }
 
 func TestRefused(t *testing.T) {
@@ -276,8 +291,10 @@ func TestRefused(t *testing.T) {
 		"prune, no rule":      {disk, `"/nowhere/a"`, `"/nowhere/a", "prune": {"web": {}}`},
 		"prune, null":         {disk, `"/nowhere/a"`, `"/nowhere/a", "prune": {"web": null}`},
 		"prune, bad rule":     {disk, `"/nowhere/a"`, `"/nowhere/a", "prune": {"web": {"keep": ["--keep-last=1"]}}`},
-		"prune, bad name":     {disk, `"/nowhere/a"`, `"/nowhere/a", "prune": {"..": {"keep": ["--keep-daily=1"]}}`},
-		"prune, unknown key":  {disk, `"/nowhere/a"`, `"/nowhere/a", "prune": {"web": {"keep": ["--keep-daily=1"], "password_file": "/x"}}`},
+		"prune, bad name":     {disk, `"/nowhere/a"`, `"/nowhere/a", "prune": {"..": {"keep": ["--keep-within=7d"]}}`},
+		"prune, unknown key":  {disk, `"/nowhere/a"`, `"/nowhere/a", "prune": {"web": {"keep": ["--keep-within=7d"], "password_file": "/x"}}`},
+		"prune, only a count": {disk, `"/nowhere/a"`, `"/nowhere/a", "prune": {"web": {"keep": ["--keep-daily=7"]}}`},
+		"prune, a part":       {disk, `"/nowhere/a"`, `"/nowhere/a", "prune": {"web": {"keep": ["--keep-within=7d"], "read_parts": 1}}`},
 		"https, not a bool":   {disk, `"cap"`, `"prune_https": "no", "cap"`},
 		"rclone alone":        {cloud, `"rclone_config": "/x",`, ""},
 		"config alone":        {disk, `{"tailnets"`, `{"rclone_config": "/x", "tailnets"`},

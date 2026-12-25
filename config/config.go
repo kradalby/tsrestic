@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/go-viper/mapstructure/v2"
@@ -23,7 +24,10 @@ import (
 // configuration.
 var ErrInvalid = errors.New("invalid configuration")
 
-const envPrefix = "TSRESTIC_"
+const (
+	envPrefix  = "TSRESTIC_"
+	keepWithin = "--keep-within"
+)
 
 // Config is the whole configuration.
 type Config struct {
@@ -138,9 +142,11 @@ var (
 	hostnameRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 	folderRE   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*$`)
 	sectionRE  = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
-	// keepRE has no --keep-last: a client could push out every good snapshot
+	// countRE has no --keep-last: a client could push out every good snapshot
 	// with a few new ones.
-	keepRE = regexp.MustCompile(`^--keep-(within(-(hourly|daily|weekly|monthly|yearly))?=([0-9]+[ymdh])+|(hourly|daily|weekly|monthly|yearly)=[0-9]+)$`)
+	countRE = regexp.MustCompile(`^--keep-(hourly|daily|weekly|monthly|yearly)=[0-9]{1,5}$`)
+	// withinRE has each unit once, because restic takes the last of two.
+	withinRE = regexp.MustCompile(`^--keep-within(?:-(?:hourly|daily|weekly|monthly|yearly))?=([0-9]{1,5}y)?([0-9]{1,5}m)?([0-9]{1,5}d)?([0-9]{1,5}h)?$`)
 
 	reserved = []string{"config", "data", "index", "keys", "locks", "snapshots", "metrics", "debug"}
 )
@@ -252,13 +258,42 @@ func (p *Prune) check(repo string) error {
 		return errors.New("no --keep-* rule")
 	}
 
+	names := map[string]bool{}
+
 	for _, rule := range p.Keep {
-		if !keepRE.MatchString(rule) {
-			return fmt.Errorf("%q is not a rule by time, like --keep-daily=7 or --keep-within=14d", rule)
+		name, value, _ := strings.Cut(rule, "=")
+		units := withinRE.FindStringSubmatch(rule)
+
+		switch {
+		case value == "" || units == nil && !countRE.MatchString(rule):
+			return fmt.Errorf("%q is not a rule by time, like --keep-daily=7 or --keep-within=1y5m14d12h", rule)
+		case names[name]:
+			return fmt.Errorf("two rules %s, of which restic takes the last", name)
+		case name == keepWithin && !aWeek(units[1:]):
+			return fmt.Errorf("%s is less than 7 days", rule)
 		}
+
+		names[name] = true
+	}
+
+	// A client can fill every count with new snapshots, and so push out the good
+	// ones. Only this rule keeps all.
+	if !names[keepWithin] {
+		return errors.New("no " + keepWithin)
 	}
 
 	return nil
+}
+
+// aWeek says whether years, months, days and hours are at least 7 days. The
+// shortest month is longer, so nobody has to know how long one is.
+func aWeek(units []string) bool {
+	var n [4]int
+	for i, unit := range units {
+		n[i], _ = strconv.Atoi(strings.TrimRight(unit, "ymdh")) // empty is 0
+	}
+
+	return n[0] > 0 || n[1] > 0 || n[2]*24+n[3] >= 7*24
 }
 
 func within(path, dir string) bool {

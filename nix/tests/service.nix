@@ -36,14 +36,14 @@ in
               repo = "pruned";
               keep = {
                 daily = 1;
-                within = "1h";
+                within = "7d";
               };
             };
             gone = {
               tailnet = "alpha";
               store = "gone";
               repo = "any";
-              keep.daily = 1;
+              keep.within = "7d";
             };
           };
         };

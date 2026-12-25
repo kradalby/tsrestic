@@ -67,7 +67,7 @@ restic --retry-lock 2h backup /srv # waits for a prune
           "path": "/storage/restic",
           "prune": {
             "web": {
-              "keep": ["--keep-daily=7", "--keep-within=14d"],
+              "keep": ["--keep-daily=30", "--keep-within=14d"],
             },
           },
         },
@@ -122,11 +122,16 @@ services.tsrestic.prune.web = {
   tailnet = "home";
   store = "disk";
   repo = "web";
-  keep = { daily = 7; weekly = 5; within = "14d"; };
+  keep = { daily = 30; weekly = 10; within = "14d"; };
 };
 ```
 
-`keep` has no `last`, or a client could push out good snapshots with a few new ones.
+`keep` needs a `within` of at least 7 days, as in `1y5m14d12h`, which keeps all snapshots of
+that time up to the newest. A client can fill the other rules with junk that has an honest
+date, and so push out good snapshots, but not those in this window. Make it longer than you
+need to notice a break-in. A month always counts as more than 7 days. For the same reason
+there is no `last`.
+
 Without the module, `restic` must be in `PATH`, and `zfs` for a disk.
 
 A prune over plain HTTP is refused. Set `prune_https` of a tailnet to `false` only if its

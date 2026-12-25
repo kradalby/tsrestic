@@ -110,7 +110,7 @@ in
               rules = tailnet: repo: {
                 inherit tailnet repo;
                 store = "disk";
-                keep.within = "1h";
+                keep.within = "7d";
               };
             in
             {

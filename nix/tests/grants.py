@@ -179,7 +179,7 @@ with subtest("prune"):
     unchanged(before)
 
     r = restic(disk, "web")
-    web.succeed(f'{r} backup --time "$(date -d "-3 hours" "+%F %T")" /etc/hosts')
+    old_backup(web, r, "/etc/hosts", 8, "/srv/alpha/web")
     old = json.loads(web.succeed(f"{r} snapshots --json"))
     out = web.succeed(prune(SECURE, "web"))
     if not out.endswith("tsrestic: prune done\n") or runs() != 1:

@@ -51,16 +51,32 @@ let
           (
             rule:
             lib.mkOption {
-              type = lib.types.nullOr (lib.types.strMatching "([0-9]+[ymdh])+");
+              type = lib.types.nullOr (
+                lib.types.strMatching "([0-9]{1,5}y)?([0-9]{1,5}m)?([0-9]{1,5}d)?([0-9]{1,5}h)?"
+              );
               default = null;
               example = "14d";
-              description = "Duration for `restic forget --keep-${rule}`.";
+              description =
+                "Duration for `restic forget --keep-${rule}`, as in `1y5m7d2h`."
+                +
+                  lib.optionalString (rule == "within")
+                    " Required, and at least 7 days: the other rules alone let a client push out good snapshots with new ones.";
             }
           );
   };
 
   storeOf = p: (cfg.settings.tailnets.${p.tailnet} or { }).stores.${p.store} or { };
   keepOf = p: lib.filterAttrs (_: value: value != null) p.keep;
+  # The shortest month is longer, so nobody has to know how long one is.
+  aWeek =
+    within:
+    let
+      units = map (n: if n == null then 0 else lib.toIntBase10 n) (
+        builtins.match "(([0-9]+)y)?(([0-9]+)m)?(([0-9]+)d)?(([0-9]+)h)?" within
+      );
+      unit = lib.elemAt units;
+    in
+    unit 1 > 0 || unit 3 > 0 || unit 5 * 24 + unit 7 >= 7 * 24;
   onDisk = lib.any (p: storeOf p ? path) prunes;
 in
 {
@@ -92,8 +108,8 @@ in
           message = "services.tsrestic.prune.${name} names a store that settings.tailnets does not have.";
         }
         {
-          assertion = keepOf p != { };
-          message = "services.tsrestic.prune.${name}.keep has no rule.";
+          assertion = p.keep.within != null && aWeek p.keep.within;
+          message = "services.tsrestic.prune.${name}.keep.within is not at least 7 days.";
         }
       ]) cfg.prune
     );

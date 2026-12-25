@@ -267,9 +267,10 @@ def start_prune(unit):
 with subtest("a prune that is refused, or has no undo"):
     alpha.succeed(f"install -m 0400 /dev/null /root/password; echo {SECRET} >/root/password")
     alpha.succeed(f"{r} init")
-    for hours in (26, 25, 0):
-        time = f"$(date -d '-{hours} hours' '+%F %T')"
-        alpha.succeed(f'echo {hours} >>/data/more; {r} backup --time "{time}" /data')
+    for days in (9, 8):
+        alpha.succeed(f"echo {days} >>/data/more")
+        old_backup(alpha, r, "/data", days, pruned)
+    alpha.succeed(f"echo now >>/data/more; {r} backup /data")
 
     before = files()
     for repo, why in (

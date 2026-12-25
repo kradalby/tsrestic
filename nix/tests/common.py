@@ -79,5 +79,12 @@ def wait_for_status(machine, url, path, want):
     )
 
 
+def old_backup(client, command, path, days, repo):
+    """Makes a backup of path that is some days old. restic in command is on repo."""
+    client.succeed(f'{command} backup --time "$(date -d "-{days} days" "+%F %T")" {path}')
+    # Else the server doubts it, because it has just arrived.
+    server.succeed(f"touch -d '-{days} days' {repo}/snapshots/$(ls -t {repo}/snapshots | head -n 1)")
+
+
 def name(content):
     return hashlib.sha256(content.encode()).hexdigest()

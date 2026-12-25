@@ -29,12 +29,14 @@ let
       "metrics"
       "debug"
     ];
+  # Null is no rules, as for the server.
+  rulesOf = store: if store.prune or null == null then { } else store.prune;
   names =
     lib.attrNames tailnets
     ++ lib.concatMap (
       t:
       lib.concatLists (
-        lib.mapAttrsToList (store: s: [ store ] ++ lib.attrNames (s.prune or { })) (t.stores or { })
+        lib.mapAttrsToList (store: s: [ store ] ++ lib.attrNames (rulesOf s)) (t.stores or { })
       )
     ) (lib.attrValues tailnets);
 

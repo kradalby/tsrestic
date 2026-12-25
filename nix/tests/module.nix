@@ -30,15 +30,17 @@ let
     cap = "c";
     stores.s = store;
   };
+  complaints =
+    tsrestic:
+    map (a: a.message) (
+      lib.filter (a: !a.assertion && lib.hasInfix "tsrestic" a.message) (eval tsrestic).assertions
+    );
   refusals =
     prune:
-    map (a: a.message) (
-      lib.filter (a: !a.assertion && lib.hasInfix "tsrestic" a.message)
-        (eval {
-          settings.tailnets.n = tailnet { path = "/s"; };
-          inherit prune;
-        }).assertions
-    );
+    complaints {
+      settings.tailnets.n = tailnet { path = "/s"; };
+      inherit prune;
+    };
   web = keep: {
     tailnet = "n";
     store = "s";
@@ -99,7 +101,13 @@ let
     rclone = "J:";
     prune = rules;
   };
-  none = service { path = "/s"; };
+  noRules = [
+    { path = "/s"; }
+    {
+      path = "/s";
+      prune = null;
+    }
+  ];
 
   results = {
     accepted =
@@ -145,14 +153,11 @@ let
           };
         } == badName "data"
       &&
-        map (a: a.message) (
-          lib.filter (a: !a.assertion && lib.hasInfix "tsrestic" a.message)
-            (eval {
-              settings.tailnets.n = (tailnet { }) // {
-                stores.S.path = "/s";
-              };
-            }).assertions
-        ) == badName "S";
+        complaints {
+          settings.tailnets.n = (tailnet { }) // {
+            stores.S.path = "/s";
+          };
+        } == badName "S";
     twice =
       refusals {
         a = web { within = "30d"; };
@@ -169,7 +174,12 @@ let
       && !has cloud "zfs"
       && !(cloud.serviceConfig ? DeviceAllow)
       && cloud.environment ? RESTIC_CACHE_DIR;
-    none = !has none "restic" && !(none.environment ? RESTIC_CACHE_DIR);
+    none = lib.all (
+      store:
+      complaints { settings.tailnets.n = tailnet store; } == [ ]
+      && !has (service store) "restic"
+      && !((service store).environment ? RESTIC_CACHE_DIR)
+    ) noRules;
   };
   failed = lib.attrNames (lib.filterAttrs (_: ok: !ok) results);
 in

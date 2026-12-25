@@ -80,11 +80,20 @@ let
     in
     unit 1 > 0 || unit 3 > 0 || unit 5 * 24 + unit 7 >= 7 * 24;
   # Of the merged settings, which may have rules that are not from cfg.prune.
-  pruned = lib.filter (store: (store.prune or { }) != { }) (
-    lib.concatMap (tailnet: lib.attrValues (tailnet.stores or { })) (
-      lib.attrValues (cfg.settings.tailnets or { })
-    )
-  );
+  pruned =
+    lib.filter
+      (
+        store:
+        !lib.elem (store.prune or null) [
+          null
+          { }
+        ]
+      )
+      (
+        lib.concatMap (tailnet: lib.attrValues (tailnet.stores or { })) (
+          lib.attrValues (cfg.settings.tailnets or { })
+        )
+      );
   onDisk = lib.any (store: store ? path) pruned;
 in
 {

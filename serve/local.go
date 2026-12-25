@@ -57,6 +57,9 @@ func (p *pruner) serveLocal(w http.ResponseWriter, r *http.Request) {
 		err = errRule
 	default:
 		_, err = p.serve(res, r.WithContext(ctx), t)
+		if r.Method == http.MethodDelete {
+			p.deleted(t, err)
+		}
 	}
 
 	if err != nil {

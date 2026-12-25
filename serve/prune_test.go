@@ -1067,6 +1067,79 @@ func TestStorageHangs(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// TestUndeleted: restic calls it a success when a pack stays.
+func TestUndeleted(t *testing.T) {
+	s := newPruneSite(t, "disk")
+	s.fill(t, "mine", 0)
+
+	restic, err := exec.LookPath("restic")
+	require.NoError(t, err)
+
+	// In place of restic prune, which would try for a quarter of an hour.
+	at, done := filepath.Join(t.TempDir(), "at"), filepath.Join(t.TempDir(), "done")
+	fakes(t, "restic", fmt.Sprintf(`[ "$1" = prune ] || exec '%s' "$@"
+echo "$RESTIC_REPOSITORY" >'%s.new'; mv '%[2]s.new' '%[2]s'
+until rm '%s' 2>/dev/null; do sleep 0.01; done`, restic, at, done))
+
+	var broken atomic.Bool
+
+	s.intercept(func(w http.ResponseWriter, r *http.Request, next storage) error {
+		if r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/data/") && broken.Load() {
+			return io.ErrUnexpectedEOF
+		}
+
+		return next.Serve(w, r)
+	})
+
+	for _, recovers := range []bool{true, false} {
+		running := s.inBackground(t.Context(), t, "mine")
+		require.Eventually(t, func() bool { return os.Rename(at, at+".seen") == nil }, 20*time.Second, 10*time.Millisecond)
+
+		repo, err := os.ReadFile(at + ".seen")
+		require.NoError(t, err)
+
+		socket, _, _ := strings.Cut(strings.TrimPrefix(string(repo), "rest:http+unix://"), ":")
+		client := &http.Client{Transport: &http.Transport{
+			DisableKeepAlives: true,
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return new(net.Dialer).DialContext(ctx, "unix", socket)
+			},
+		}}
+
+		remove := func(content string) int {
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodDelete, "http://x/s/mine/data/"+id(content), nil)
+			require.NoError(t, err)
+
+			resp, err := client.Do(req)
+			require.NoError(t, err)
+			resp.Body.Close()
+
+			return resp.StatusCode
+		}
+
+		broken.Store(true)
+		require.Equal(t, 502, remove("a"))
+		require.Equal(t, 502, remove("b"))
+		broken.Store(false)
+		require.Equal(t, 200, remove("a"))
+
+		if recovers {
+			require.Equal(t, 200, remove("b"))
+		}
+
+		require.NoError(t, os.WriteFile(done, nil, 0o600))
+
+		err = <-running
+		if recovers {
+			require.NoError(t, err)
+		} else {
+			require.ErrorIs(t, err, prune.ErrFailed)
+			require.Contains(t, s.journal.String(), errDeletes.Error()+": 1 files")
+			require.Zero(t, testutil.ToFloat64(s.metrics.pruned.WithLabelValues("n", "s", "mine")))
+		}
+	}
+}
+
 // TestTooMany: a client cannot fill the memory of the server.
 func TestTooMany(t *testing.T) {
 	s := newPruneSite(t, "disk")

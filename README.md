@@ -145,7 +145,8 @@ A run stops at the first step that fails:
    that differs more stops every run until a person removes it.
 6. `restic repair index --read-all-packs`, because a client can forge an index.
 7. `restic check` on all data, or on this week's part.
-8. `restic forget`, then `restic prune`. No backup is deleted before this.
+8. `restic forget`, then `restic prune`. No backup is deleted before this. A file that the
+   storage does not delete makes the run fail.
 
 It also stops, and removes its lock, when the client leaves, when the server stops, and
 24 hours after the call. If the storage hangs in a change, the hold stays until that is

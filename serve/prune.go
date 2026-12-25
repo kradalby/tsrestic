@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -39,6 +40,7 @@ var (
 	errTooMany = errors.New("too much to read")
 	// errDraining means that the hold outlasts the run.
 	errDraining = errors.New("the storage is still busy with a change")
+	errDeletes  = errors.New("the storage did not delete everything")
 )
 
 const (
@@ -88,6 +90,11 @@ type pruner struct {
 	// out goes to the client.
 	out io.Writer
 	log *slog.Logger
+
+	mu sync.Mutex
+	// undeleted has each delete of restic that failed, until one succeeds. restic
+	// itself only warns about a pack that stays.
+	undeleted map[string]bool
 }
 
 // prune runs the prune that is configured for a repository, with the password
@@ -268,7 +275,7 @@ func (p *pruner) endHold(closeSocket func()) error {
 
 	select {
 	case <-drained:
-		return nil
+		return p.checkDeletes()
 	case <-time.After(drainTime):
 		return errDraining
 	}
@@ -325,6 +332,36 @@ func (p *pruner) work(ctx context.Context, socket string) error {
 	}
 
 	return nil
+}
+
+// deleted remembers what became of a delete.
+func (p *pruner) deleted(t target, err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	object := t.typ + "/" + t.id
+	if err == nil {
+		delete(p.undeleted, object)
+
+		return
+	}
+
+	if p.undeleted == nil {
+		p.undeleted = map[string]bool{}
+	}
+
+	p.undeleted[object] = true
+}
+
+func (p *pruner) checkDeletes() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if len(p.undeleted) == 0 {
+		return nil
+	}
+
+	return fmt.Errorf("%w: %d files are left", errDeletes, len(p.undeleted))
 }
 
 // readData takes another part each week.

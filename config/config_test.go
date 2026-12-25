@@ -34,7 +34,13 @@ const example = `
       "cap": "example.com/cap/tsrestic",
       "ops": true,
       "stores": {
-        "tjoda": { "path": "/nowhere/restic" },
+        "tjoda": {
+          "path": "/nowhere/restic",
+          "prune": {
+            "web": { "keep": ["--keep-daily=7", "--keep-within=14d"] },
+            "db": { "keep": ["--keep-weekly=5"], "read_parts": 3 },
+          },
+        },
         "jotta": { "rclone": "Jotta:" },
       },
     },
@@ -43,6 +49,7 @@ const example = `
       "hostname": "restic-tjoda",
       "control_url": "https://headscale.example.com",
       "cap": "example.org/cap/tsrestic",
+      "prune_https": false,
       "stores": { "tjoda": { "path": "/nowhere/restic-other" } },
     },
   },
@@ -51,8 +58,8 @@ const example = `
 
 // generated is the example as builtins.toJSON writes it.
 const generated = `{"local_socket":"/run/tsrestic/local.sock","login_token_files":{"Jotta":"/run/credentials/tsrestic.service/jotta-Jotta"},"rclone_config":"/var/lib/tsrestic/rclone.conf","tailnets":{` +
-	`"home":{"auth_key_file":"/run/credentials/tsrestic.service/tskey-home","cap":"example.com/cap/tsrestic","hostname":"restic-tjoda","ops":true,"stores":{"jotta":{"rclone":"Jotta:"},"tjoda":{"path":"/nowhere/restic"}}},` +
-	`"other":{"cap":"example.org/cap/tsrestic","control_url":"https://headscale.example.com","hostname":"restic-tjoda","stores":{"tjoda":{"path":"/nowhere/restic-other"}}}}}`
+	`"home":{"auth_key_file":"/run/credentials/tsrestic.service/tskey-home","cap":"example.com/cap/tsrestic","hostname":"restic-tjoda","ops":true,"stores":{"jotta":{"rclone":"Jotta:"},"tjoda":{"path":"/nowhere/restic","prune":{"db":{"keep":["--keep-weekly=5"],"read_parts":3},"web":{"keep":["--keep-daily=7","--keep-within=14d"]}}}}},` +
+	`"other":{"cap":"example.org/cap/tsrestic","control_url":"https://headscale.example.com","hostname":"restic-tjoda","prune_https":false,"stores":{"tjoda":{"path":"/nowhere/restic-other"}}}}}`
 
 func TestLoad(t *testing.T) {
 	want := &Config{
@@ -68,8 +75,12 @@ func TestLoad(t *testing.T) {
 				AuthKeyFile: "/run/credentials/tsrestic.service/tskey-home",
 				Cap:         "example.com/cap/tsrestic",
 				Ops:         true,
+				PruneHTTPS:  true,
 				Stores: map[string]*Store{
-					"tjoda": {Path: "/nowhere/restic"},
+					"tjoda": {Path: "/nowhere/restic", Prune: map[string]*Prune{
+						"web": {Keep: []string{"--keep-daily=7", "--keep-within=14d"}},
+						"db":  {Keep: []string{"--keep-weekly=5"}, ReadParts: 3},
+					}},
 					"jotta": {Rclone: "Jotta:"},
 				},
 			},
@@ -192,6 +203,45 @@ func TestSharedStorage(t *testing.T) {
 	}
 }
 
+func TestKeep(t *testing.T) {
+	check := func(parts int, keep ...string) error { return (&Prune{Keep: keep, ReadParts: parts}).check("mine") }
+
+	for _, rule := range []string{
+		"--keep-hourly=24", "--keep-daily=7", "--keep-weekly=5", "--keep-monthly=12", "--keep-yearly=75",
+		"--keep-within=14d", "--keep-within=1y5m7d2h", "--keep-within-hourly=2d", "--keep-within-daily=7d",
+		"--keep-within-weekly=1m", "--keep-within-monthly=1y", "--keep-within-yearly=75y",
+	} {
+		require.NoError(t, check(0, rule), rule)
+	}
+
+	for _, keep := range [][]string{
+		{},
+		{""},
+		{"--keep-last=3"},
+		{"--keep-tag=x"},
+		{"--keep-id=x"},
+		{"--keep-within", "14d"},
+		{"--keep-daily", "7"},
+		{"--keep-daily=-1"},
+		{"--keep-daily=unlimited"},
+		{"--keep-daily="},
+		{"--keep-within=14"},
+		{"--keep-within="},
+		{"--keep-within-last=3d"},
+		{"--keep-daily=7\n"},
+		{"--keep-daily=7 --keep-last=3"},
+		{"--prune"},
+		{"--unsafe-allow-remove-all"},
+		{"0123abcd"},
+		{"--keep-daily=7", "--keep-last=3"},
+		{"--keep-daily=7", "0123abcd"},
+	} {
+		require.Error(t, check(0, keep...), keep)
+	}
+
+	require.Error(t, check(-1, "--keep-daily=7"))
+}
+
 func TestRefused(t *testing.T) {
 	const (
 		disk  = `{"tailnets": {"n": {"hostname": "n", "cap": "c", "stores": {"s": {"path": "/nowhere/a"}}}}}`
@@ -226,6 +276,12 @@ func TestRefused(t *testing.T) {
 		"relative path":       {disk, "/nowhere/a", "nowhere/a"},
 		"relative state":      {disk, `{"tailnets"`, `{"state_dir": "x", "tailnets"`},
 		"relative socket":     {disk, `{"tailnets"`, `{"local_socket": "x", "tailnets"`},
+		"prune, no rule":      {disk, `"/nowhere/a"`, `"/nowhere/a", "prune": {"web": {}}`},
+		"prune, null":         {disk, `"/nowhere/a"`, `"/nowhere/a", "prune": {"web": null}`},
+		"prune, bad rule":     {disk, `"/nowhere/a"`, `"/nowhere/a", "prune": {"web": {"keep": ["--keep-last=1"]}}`},
+		"prune, bad name":     {disk, `"/nowhere/a"`, `"/nowhere/a", "prune": {"..": {"keep": ["--keep-daily=1"]}}`},
+		"prune, unknown key":  {disk, `"/nowhere/a"`, `"/nowhere/a", "prune": {"web": {"keep": ["--keep-daily=1"], "password_file": "/x"}}`},
+		"https, not a bool":   {disk, `"cap"`, `"prune_https": "no", "cap"`},
 		"rclone alone":        {cloud, `"rclone_config": "/x",`, ""},
 		"config alone":        {disk, `{"tailnets"`, `{"rclone_config": "/x", "tailnets"`},
 		"relative config":     {cloud, "/x", "x"},

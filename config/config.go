@@ -47,10 +47,13 @@ type Tailnet struct {
 	// ControlURL is empty for Tailscale SaaS.
 	ControlURL string `koanf:"control_url"`
 	// AuthKeyFile is read at every start, and used only for the first login.
-	AuthKeyFile string            `koanf:"auth_key_file"`
-	Cap         string            `koanf:"cap"`
-	Ops         bool              `koanf:"ops"`
-	Stores      map[string]*Store `koanf:"stores"`
+	AuthKeyFile string `koanf:"auth_key_file"`
+	Cap         string `koanf:"cap"`
+	Ops         bool   `koanf:"ops"`
+	// PruneHTTPS refuses the password of a prune over plain HTTP. It is on unless
+	// the file says otherwise.
+	PruneHTTPS bool              `koanf:"prune_https"`
+	Stores     map[string]*Store `koanf:"stores"`
 }
 
 // Store is a place for repositories. It has one of the two.
@@ -60,6 +63,16 @@ type Store struct {
 	// Rclone is a section of RcloneConfig with a colon, and a folder if not all
 	// of it is meant.
 	Rclone string `koanf:"rclone"`
+	// Prune has the repositories that a client may ask to prune.
+	Prune map[string]*Prune `koanf:"prune"`
+}
+
+// Prune says how to prune a repository. Clients have no say in it.
+type Prune struct {
+	// Keep are the arguments for restic that say which snapshots stay.
+	Keep []string `koanf:"keep"`
+	// ReadParts is how many weeks it takes to read all data. Zero is one, too.
+	ReadParts int `koanf:"read_parts"`
 }
 
 // Load reads the HuJSON file at path. TSRESTIC_* variables override its top
@@ -113,6 +126,12 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("%w: %s: %w", ErrInvalid, path, err)
 	}
 
+	for name, t := range cfg.Tailnets {
+		if t != nil && !k.Exists("tailnets"+delim+name+delim+"prune_https") {
+			t.PruneHTTPS = true
+		}
+	}
+
 	if err := cfg.check(); err != nil {
 		return nil, fmt.Errorf("%w: %s: %w", ErrInvalid, path, err)
 	}
@@ -125,6 +144,9 @@ var (
 	hostnameRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 	folderRE   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*$`)
 	sectionRE  = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+	// keepRE has no --keep-last: a client could push out every good snapshot
+	// with a few new ones.
+	keepRE = regexp.MustCompile(`^--keep-(within(-(hourly|daily|weekly|monthly|yearly))?=([0-9]+[ymdh])+|(hourly|daily|weekly|monthly|yearly)=[0-9]+)$`)
 
 	reserved = []string{"config", "data", "index", "keys", "locks", "snapshots", "metrics", "debug"}
 )
@@ -208,6 +230,39 @@ func (c *Config) check() error {
 					return fmt.Errorf("stores %s and %s share storage", a.name, b.name)
 				}
 			}
+		}
+	}
+
+	return c.checkPrune()
+}
+
+func (c *Config) checkPrune() error {
+	for name, t := range c.Tailnets {
+		for store, s := range t.Stores {
+			for repo, p := range s.Prune {
+				if err := p.check(repo); err != nil {
+					return fmt.Errorf("prune of %s/%s/%s: %w", name, store, repo, err)
+				}
+			}
+		}
+	}
+
+	return nil
+}
+
+func (p *Prune) check(repo string) error {
+	switch {
+	case !ValidName(repo):
+		return errors.New("not a name of a repository")
+	case p == nil || len(p.Keep) == 0:
+		return errors.New("no --keep-* rule")
+	case p.ReadParts < 0:
+		return fmt.Errorf("%d parts to read", p.ReadParts)
+	}
+
+	for _, rule := range p.Keep {
+		if !keepRE.MatchString(rule) {
+			return fmt.Errorf("%q is not a rule by time, like --keep-daily=7 or --keep-within=14d", rule)
 		}
 	}
 

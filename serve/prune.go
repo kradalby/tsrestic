@@ -592,7 +592,7 @@ func (p *pruner) restic(ctx context.Context, socket string, stdout io.Writer, ar
 
 	err := cmd.Start()
 	if err == nil {
-		// The first to go if memory runs out, and not the server.
+		// The kernel prefers it to the server if memory runs out.
 		oom := fmt.Sprintf("/proc/%d/oom_score_adj", cmd.Process.Pid)
 		if err := os.WriteFile(oom, []byte("1000"), 0); err != nil {
 			p.log.Warn("the server may be killed in place of restic", "err", err)

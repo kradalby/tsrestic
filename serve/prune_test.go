@@ -1269,9 +1269,9 @@ func (endless) Each(_ context.Context, _ string, visit remote.Visit) error {
 	return nil
 }
 
-// TestFirstToGo: the kernel takes restic if memory runs out, and the server goes
-// on.
-func TestFirstToGo(t *testing.T) {
+// TestOOMScore: restic tells the kernel to prefer it if memory runs out, and the
+// server goes on without it.
+func TestOOMScore(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("needs /proc")
 	}
@@ -1561,24 +1561,38 @@ func (s *pruneSite) last() (pid int, command string) {
 	return pid, fields[1]
 }
 
-// kill kills the restic that a prune started last. The PID 0 would stand for the
-// tests themselves.
+// kill kills the restic that a prune started last.
 func (s *pruneSite) kill() error {
-	pid, _ := s.last()
-	if pid <= 0 {
-		return fmt.Errorf("no PID in %q", s.lines())
+	pid, err := s.pid()
+	if err != nil {
+		return err
 	}
 
 	return syscall.Kill(pid, syscall.SIGKILL)
 }
 
-func TestKillNobody(t *testing.T) {
-	s := &pruneSite{restics: filepath.Join(t.TempDir(), "restics")}
-	require.ErrorContains(t, s.kill(), "no PID")
+// pid returns the PID of the restic that a prune started last. 0 would stand for
+// the tests themselves.
+func (s *pruneSite) pid() (int, error) {
+	pid, _ := s.last()
+	if pid <= 0 {
+		return 0, fmt.Errorf("no PID in %q", s.lines())
+	}
 
-	for _, line := range []string{"", "\n", "x prune\n", "0 prune\n", "-1 prune\n"} {
+	return pid, nil
+}
+
+func TestPID(t *testing.T) {
+	s := &pruneSite{restics: filepath.Join(t.TempDir(), "restics")}
+	_, err := s.pid()
+	require.ErrorContains(t, err, "no PID")
+
+	for line, want := range map[string]int{"": 0, "\n": 0, "x prune\n": 0, "0 prune\n": 0, "-1 prune\n": 0, "7 prune\n": 7} {
 		require.NoError(t, os.WriteFile(s.restics, []byte(line), 0o600))
-		require.ErrorContains(t, s.kill(), "no PID", line)
+
+		pid, err := s.pid()
+		require.Equal(t, want, pid, line)
+		require.Equal(t, want == 0, err != nil, line)
 	}
 }
 

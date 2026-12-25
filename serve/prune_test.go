@@ -769,7 +769,7 @@ func TestSnapshotGone(t *testing.T) {
 	var lists atomic.Int64
 
 	s.watch(func(r *http.Request) {
-		// restic reads the first.
+		// The server reads the first.
 		if r.URL.Path == "/snapshots/" && lists.Add(1) == 2 {
 			os.Remove(filepath.Join(s.dir("mine"), "snapshots", gone))
 		}
@@ -778,7 +778,7 @@ func TestSnapshotGone(t *testing.T) {
 	out, err := s.prune(t)
 	require.ErrorIs(t, err, prune.ErrFailed)
 	require.Contains(t, out, errDates.Error())
-	require.Contains(t, out, gone+": the server does not have it")
+	require.Contains(t, out, gone+": restic does not know it")
 	require.Len(t, s.started(t), 1)
 }
 
@@ -1247,6 +1247,13 @@ func TestTooMany(t *testing.T) {
 		_, err := s.pruner(t).arrivals(t.Context(), typ)
 		require.ErrorIs(t, err, errTooMany)
 	}
+
+	// Without a list by restic, for which the server has no limit.
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	require.ErrorIs(t, s.pruner(t).checkDates(ctx, "/nowhere"), errTooMany)
+	require.Empty(t, s.started(t))
 }
 
 // endless has more objects than anyone may hold.

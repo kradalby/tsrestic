@@ -510,6 +510,12 @@ func (p *pruner) removeLock(ctx context.Context, lock string) error {
 // checkDates compares the time that each snapshot claims with that of its
 // arrival, which no client chooses.
 func (p *pruner) checkDates(ctx context.Context, socket string) error {
+	// Ahead of restic, whose list has no limit of its own.
+	arrivals, err := p.arrivals(ctx, "snapshots")
+	if err != nil {
+		return err
+	}
+
 	listing, tooMany := context.WithCancelCause(ctx)
 	defer tooMany(nil)
 
@@ -524,11 +530,6 @@ func (p *pruner) checkDates(ctx context.Context, socket string) error {
 	}
 	if err := json.Unmarshal(out.buf.Bytes(), &snapshots); err != nil {
 		return fmt.Errorf("reading snapshots: %w", err)
-	}
-
-	arrivals, err := p.arrivals(ctx, "snapshots")
-	if err != nil {
-		return err
 	}
 
 	doubts := []error{}

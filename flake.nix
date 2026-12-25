@@ -91,7 +91,9 @@
               goRace = true;
               testFlags = [ "-shuffle=on" ];
               nativeCheckInputs = [ pkgs.restic ];
-              testEnv = "export FORGE_BIN=${forge pkgs}";
+              testEnv =
+                "export FORGE_BIN=${forge pkgs}"
+                + pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux "\nexport MODULE_CONFIG=${self.checks.${system}.module}";
             }
           );
           golangci-lint = kn.goLint c;

@@ -33,7 +33,7 @@ let
       lib.genAttrs [ "hourly" "daily" "weekly" "monthly" "yearly" ] (
         period:
         lib.mkOption {
-          type = lib.types.nullOr lib.types.ints.positive;
+          type = lib.types.nullOr (lib.types.ints.between 1 99999);
           default = null;
           description = "Number of ${period} snapshots to keep.";
         }
@@ -52,7 +52,9 @@ let
             rule:
             lib.mkOption {
               type = lib.types.nullOr (
-                lib.types.strMatching "([0-9]{1,5}y)?([0-9]{1,5}m)?([0-9]{1,5}d)?([0-9]{1,5}h)?"
+                lib.types.addCheck
+                  (lib.types.strMatching "([0-9]{1,5}y)?([0-9]{1,5}m)?([0-9]{1,5}d)?([0-9]{1,5}h)?")
+                  (rule: rule != "")
               );
               default = null;
               example = "14d";

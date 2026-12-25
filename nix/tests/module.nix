@@ -1,5 +1,6 @@
 # What evaluation alone can tell of the module: what it refuses, and what the
-# service gets.
+# service gets. It builds the configuration that the module writes, for the Go
+# tests to load.
 {
   nixpkgs,
   pkgs,
@@ -45,6 +46,43 @@ let
     inherit keep;
   };
 
+  # A type throws where an assertion would only tell.
+  throws =
+    keep:
+    !(builtins.tryEval (
+      builtins.deepSeq
+        (eval {
+          settings.tailnets.n = tailnet { path = "/s"; };
+          prune.a = web (keep // { within = "7d"; });
+        }).services.tsrestic.settings
+        null
+    )).success;
+  badName = name: [
+    "services.tsrestic has a tailnet, store or repository whose name is not lower case, or reserved: ${name}"
+  ];
+
+  # All that the options let through.
+  widest = eval {
+    settings.tailnets.n = tailnet { path = "/s"; };
+    prune.a = web (
+      lib.genAttrs [ "hourly" "daily" "weekly" "monthly" "yearly" ] (_: 99999)
+      // lib.genAttrs (map (period: "within-${period}") [
+        "hourly"
+        "daily"
+        "weekly"
+        "monthly"
+        "yearly"
+      ]) (_: "99999y99999m99999d99999h")
+      // {
+        within = "0007d";
+      }
+    );
+  };
+  start = widest.systemd.services.tsrestic.serviceConfig.ExecStart;
+  written = lib.addContextFrom start (
+    lib.head (builtins.match ".*(/nix/store/[^/]*-tsrestic.hujson).*" start)
+  );
+
   service = store: (eval { settings.tailnets.n = tailnet store; }).systemd.services.tsrestic;
   has = service: name: lib.any (p: lib.getName p == name) service.path;
   rules.web.keep = [ "--keep-within=7d" ];
@@ -86,10 +124,35 @@ let
     refused = lib.all tooShort [
       { daily = 7; }
       { within-daily = "14d"; }
-      { within = ""; }
       { within = "0d"; }
       { within = "6d23h"; }
     ];
+    typed = lib.all throws [
+      { within-daily = ""; }
+      { daily = 0; }
+      { daily = 100000; }
+    ];
+    names =
+      refusals {
+        a = web { within = "7d"; } // {
+          repo = "Web";
+        };
+      } == badName "Web"
+      &&
+        refusals {
+          a = web { within = "7d"; } // {
+            repo = "data";
+          };
+        } == badName "data"
+      &&
+        map (a: a.message) (
+          lib.filter (a: !a.assertion && lib.hasInfix "tsrestic" a.message)
+            (eval {
+              settings.tailnets.n = (tailnet { }) // {
+                stores.S.path = "/s";
+              };
+            }).assertions
+        ) == badName "S";
     twice =
       refusals {
         a = web { within = "30d"; };
@@ -99,6 +162,7 @@ let
       has disk "restic"
       && has disk "zfs"
       && disk.serviceConfig.DeviceAllow == "/dev/zfs rw"
+      && disk.serviceConfig.BindPaths == "-/dev/zfs"
       && disk.environment ? RESTIC_CACHE_DIR;
     cloud =
       has cloud "restic"
@@ -110,4 +174,4 @@ let
   failed = lib.attrNames (lib.filterAttrs (_: ok: !ok) results);
 in
 assert lib.assertMsg (failed == [ ]) "nix/tests/module.nix: ${toString failed}";
-pkgs.emptyFile
+pkgs.runCommand "tsrestic-module.hujson" { } "cp ${written} $out"

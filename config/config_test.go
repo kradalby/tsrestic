@@ -255,6 +255,18 @@ func TestKeep(t *testing.T) {
 	require.Error(t, check())
 }
 
+// TestGenerated: the module lets nothing through that would stop the server.
+func TestGenerated(t *testing.T) {
+	path := os.Getenv("MODULE_CONFIG")
+	if path == "" {
+		t.Skip("no MODULE_CONFIG")
+	}
+
+	c, err := Load(path)
+	require.NoError(t, err)
+	require.Len(t, c.Tailnets["n"].Stores["s"].Prune["web"].Keep, 11)
+}
+
 func TestRefused(t *testing.T) {
 	const (
 		disk  = `{"tailnets": {"n": {"hostname": "n", "cap": "c", "stores": {"s": {"path": "/nowhere/a"}}}}}`

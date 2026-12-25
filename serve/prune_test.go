@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -433,10 +434,12 @@ func TestPasswordStaysInside(t *testing.T) {
 	var visible lockedBuffer
 
 	s.watch(func(*http.Request) {
-		pid, _ := s.last()
-		for _, name := range []string{"cmdline", "environ"} {
-			text, _ := os.ReadFile(fmt.Sprintf("/proc/%d/%s", pid, name))
-			visible.Write(text)
+		if runtime.GOOS == "linux" {
+			pid, _ := s.last()
+			for _, name := range []string{"cmdline", "environ"} {
+				text, _ := os.ReadFile(fmt.Sprintf("/proc/%d/%s", pid, name))
+				visible.Write(text)
+			}
 		}
 
 		filepath.WalkDir(os.Getenv("RUNTIME_DIRECTORY"), func(path string, d fs.DirEntry, _ error) error {
@@ -463,7 +466,10 @@ func TestPasswordStaysInside(t *testing.T) {
 	require.NoError(t, err)
 
 	// Without the text in a failure, which has the environment of whoever tests.
-	require.Positive(t, strings.Count(visible.String(), "RESTIC_REPOSITORY"), "looked at the wrong process")
+	if runtime.GOOS == "linux" {
+		require.Positive(t, strings.Count(visible.String(), "RESTIC_REPOSITORY"), "looked at the wrong process")
+	}
+
 	require.Positive(t, strings.Count(string(environs), "RESTIC_REPOSITORY"))
 
 	families, err := s.gather.Gather()
@@ -1184,6 +1190,27 @@ func (s *pruneSite) last() (pid int, command string) {
 	return pid, fields[1]
 }
 
+// kill kills the restic that a prune started last. The PID 0 would stand for the
+// tests themselves.
+func (s *pruneSite) kill() error {
+	pid, _ := s.last()
+	if pid <= 0 {
+		return fmt.Errorf("no PID in %q", s.lines())
+	}
+
+	return syscall.Kill(pid, syscall.SIGKILL)
+}
+
+func TestKillNobody(t *testing.T) {
+	s := &pruneSite{restics: filepath.Join(t.TempDir(), "restics")}
+	require.ErrorContains(t, s.kill(), "no PID")
+
+	for _, line := range []string{"", "\n", "x prune\n", "0 prune\n", "-1 prune\n"} {
+		require.NoError(t, os.WriteFile(s.restics, []byte(line), 0o600))
+		require.ErrorContains(t, s.kill(), "no PID", line)
+	}
+}
+
 // childEnv makes the test binary a server that prunes "mine" in this store, for
 // TestKill to kill.
 const childEnv = "PRUNE_TEST_STORE"
@@ -1216,8 +1243,11 @@ func pruneChild(store string) error {
 				return
 			}
 
-			pid, _ := restics.last()
-			syscall.Kill(pid, syscall.SIGKILL)
+			if err := restics.kill(); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+
 			syscall.Kill(os.Getpid(), syscall.SIGKILL)
 			select {}
 		}}, err

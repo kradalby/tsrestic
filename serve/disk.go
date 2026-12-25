@@ -40,9 +40,13 @@ func (d *disk) Serve(w http.ResponseWriter, r *http.Request) error {
 // Each does not leave it to rest-server, which collects all names first. A
 // client that adds small objects for long enough makes that more than the
 // process may hold.
-func (d *disk) Each(_ context.Context, typ string, visit remote.Visit) error {
+func (d *disk) Each(ctx context.Context, typ string, visit remote.Visit) error {
 	dir := filepath.Join(d.dir, typ)
 	file := func(st os.FileInfo) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
 		// A part of an upload, which a kill leaves behind.
 		if strings.Contains(st.Name(), ".rest-server-temp") {
 			return nil

@@ -136,9 +136,10 @@ control server gives no certificates: then only WireGuard protects the password.
 
 A run stops at the first step that fails:
 
-1. Wait for the prune of another repository. A second call for the same one gets a 409.
-2. Look for an undo. A disk needs a ZFS snapshot less than 25 hours old.
-3. Wait up to 2 hours for client locks. Remove those older than 35 minutes.
+1. Wait up to 2 hours for client locks. Remove those older than 35 minutes. A second call
+   for the same repository gets a 409.
+2. Wait for the prune of another repository, and then look for client locks again.
+3. Look for an undo. A disk needs a ZFS snapshot less than 25 hours old.
 4. Take a hold: uploads get a 503 until the run ends.
 5. Compare the time in each snapshot with its arrival. They may differ by 48 hours. One
    that differs more stops every run until a person removes it.
@@ -147,7 +148,8 @@ A run stops at the first step that fails:
 8. `restic forget`, then `restic prune`. No backup is deleted before this.
 
 It also stops, and removes its lock, when the client leaves, when the server stops, and
-after 24 hours. So run it from a timer that tries again:
+24 hours after the call. If the storage hangs in a change, the hold stays until that is
+done, and other repositories go on. So run it from a timer that tries again:
 
 ```nix
 systemd.services.restic-prune = {

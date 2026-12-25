@@ -352,6 +352,10 @@ func (s *site) prune(t *testing.T) (string, error) {
 func (s *site) pruneWith(ctx context.Context, t *testing.T, repo string) (string, error) {
 	t.Helper()
 
+	// A run that waits for good must fail its test, and not hang it.
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+
 	out := &lockedBuffer{}
 	err := prune.Ask(ctx, s.url+"/s/"+repo, []byte("geheim\n"), io.MultiWriter(out, t.Output()))
 
@@ -785,14 +789,22 @@ func TestReadParts(t *testing.T) {
 	require.Contains(t, s.started(t)[2], "--read-data-subset=")
 }
 
+// setForTesting changes a limit until the end of the test.
+func setForTesting[T any](t *testing.T, limit *T, value T) {
+	t.Helper()
+
+	before := *limit
+	*limit = value
+
+	t.Cleanup(func() { *limit = before })
+}
+
 // SetPollForTesting makes the wait for clients short.
 func SetPollForTesting(t *testing.T, interval, atMost time.Duration) {
 	t.Helper()
 
-	pollBefore, waitBefore := pollInterval, waitTime
-	pollInterval, waitTime = interval, atMost
-
-	t.Cleanup(func() { pollInterval, waitTime = pollBefore, waitBefore })
+	setForTesting(t, &pollInterval, interval)
+	setForTesting(t, &waitTime, atMost)
 }
 
 // leaveLock kills a backup, whose lock then has the name of this machine and the PID
@@ -928,6 +940,131 @@ func TestOneAtATime(t *testing.T) {
 		require.NoError(t, <-running)
 		require.NoError(t, <-second)
 	})
+}
+
+// TestSlotForWork: a repository whose clients are at work does not keep the slot
+// from others. Whoever comes while it waits for the slot counts, too.
+func TestSlotForWork(t *testing.T) {
+	s := newPruneSite(t, "disk")
+	s.fill(t, "mine", fiveAges...)
+	s.fill(t, "second", 0)
+	s.keep("second", keepTwo)
+	SetPollForTesting(t, 10*time.Millisecond, time.Minute)
+
+	lock := s.file("locks", id("a lock"))
+	require.Equal(t, 200, s.add(t, "locks", "a lock"))
+
+	waiting := s.inBackground(t.Context(), t, "mine")
+	_, err := s.pruneWith(t.Context(), t, "second")
+	require.NoError(t, err)
+	require.Empty(t, waiting)
+
+	// Now it waits for the slot, and the client comes back.
+	require.NoError(t, s.pruneSlot.Acquire(t.Context(), 1))
+	s.started(t)
+
+	looks := make(chan struct{}, 10000)
+
+	s.watch(func(r *http.Request) {
+		if r.URL.Path == "/locks/" {
+			looks <- struct{}{}
+		}
+	})
+	require.NoError(t, os.Remove(lock))
+	require.Eventually(t, func() bool {
+		before := len(looks)
+		<-time.After(100 * time.Millisecond)
+
+		return len(looks) == before
+	}, 10*time.Second, time.Millisecond)
+	require.Equal(t, 200, s.add(t, "locks", "a lock"))
+	s.pruneSlot.Release(1)
+
+	// It looks again, and lets go of the slot.
+	for len(looks) > 0 {
+		<-looks
+	}
+
+	for range 3 {
+		<-looks
+	}
+
+	require.False(t, s.isClosed())
+	require.Empty(t, s.started(t))
+	require.NoError(t, s.pruneSlot.Acquire(t.Context(), 1))
+	s.pruneSlot.Release(1)
+
+	require.NoError(t, os.Remove(lock))
+	require.NoError(t, <-waiting)
+}
+
+// TestTooLong: the limit counts from the call, so also while it waits.
+func TestTooLong(t *testing.T) {
+	s := newPruneSite(t, "disk")
+	s.fill(t, "mine", fiveAges...)
+	setForTesting(t, &runTime, 100*time.Millisecond)
+	require.NoError(t, s.pruneSlot.Acquire(t.Context(), 1))
+
+	s.refused(t, prune.ErrFailed, errTooLong.Error())
+	require.Empty(t, s.started(t))
+	s.pruneSlot.Release(1)
+
+	setForTesting(t, &runTime, 5*time.Second)
+	s.watch(func(r *http.Request) {
+		if s.step() == "check" && strings.HasPrefix(r.URL.Path, "/data/") {
+			await(t, r.Context().Done())
+		}
+	})
+
+	before := s.backups(t)
+	out, err := s.prune(t)
+	require.ErrorIs(t, err, prune.ErrFailed)
+	require.Contains(t, out, errTooLong.Error())
+	require.Equal(t, before, s.backups(t))
+}
+
+// TestStorageHangs: a run ends without a change that hangs. Its hold does not, and
+// nobody else has to wait.
+func TestStorageHangs(t *testing.T) {
+	s := newPruneSite(t, "disk")
+	s.fill(t, "mine", fiveAges...)
+	s.fill(t, "second", 0)
+	s.keep("second", keepTwo)
+	setForTesting(t, &drainTime, 100*time.Millisecond)
+
+	hangs, proceed := make(chan struct{}, 1000), make(chan struct{})
+
+	s.watch(func(r *http.Request) {
+		if r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/snapshots/") {
+			hangs <- struct{}{}
+
+			await(t, proceed)
+		}
+	})
+
+	ctx, leave := context.WithCancel(t.Context())
+	running := s.inBackground(ctx, t, "mine")
+
+	<-hangs
+	leave()
+	require.Error(t, <-running)
+	require.Eventually(t, func() bool {
+		return strings.Contains(s.journal.String(), errDraining.Error())
+	}, 40*time.Second, 10*time.Millisecond)
+
+	require.Equal(t, 503, s.add(t, "data", "x"))
+	require.NotContains(t, s.journal.String(), "hold ended")
+	s.refused(t, prune.ErrRefused, "409 Conflict")
+
+	_, err := s.pruneWith(t.Context(), t, "second")
+	require.NoError(t, err)
+
+	close(proceed)
+	s.awaitRelease(t)
+	require.Equal(t, 200, s.add(t, "data", "x"))
+
+	_, err = s.prune(t)
+	require.NoError(t, err)
 }
 
 // keeper is a body that keeps the memory it was read into.

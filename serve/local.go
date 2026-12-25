@@ -16,7 +16,7 @@ const everyUpload = math.MaxInt64
 
 // listen opens the repository to the restic of a prune, with the deletes that it
 // needs, on a socket that only this user can reach. closeSocket waits for the
-// requests that still run.
+// requests that still run. On a disk that hangs that has no end.
 func (p *pruner) listen(ctx context.Context) (socket string, closeSocket func(), err error) {
 	// systemd removes what a killed server leaves there.
 	dir, err := os.MkdirTemp(os.Getenv("RUNTIME_DIRECTORY"), "prune")
@@ -36,7 +36,7 @@ func (p *pruner) listen(ctx context.Context) (socket string, closeSocket func(),
 	go srv.Serve(ln) //nolint:errcheck // ends by Shutdown
 
 	return socket, func() {
-		srv.Shutdown(context.WithoutCancel(ctx)) //nolint:errcheck // every request has its deadline
+		srv.Shutdown(context.WithoutCancel(ctx)) //nolint:errcheck // it has no deadline
 		os.RemoveAll(dir)
 	}, nil
 }

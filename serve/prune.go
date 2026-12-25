@@ -2,6 +2,7 @@ package serve
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json/v2"
 	"errors"
@@ -34,6 +35,8 @@ var (
 	errStopping = errors.New("the server stops")
 	errGone     = errors.New("the client is gone")
 	errTooLong  = errors.New("it takes too long")
+	// errDraining means that the hold outlasts the run.
+	errDraining = errors.New("the storage is still busy with a change")
 )
 
 const (
@@ -48,8 +51,6 @@ const (
 	retryLock = "--retry-lock=30m"
 	// interruptTime is what restic gets to remove its lock.
 	interruptTime = 30 * time.Second
-	// runTime ends a run that hangs, or nobody could add to the repository again.
-	runTime = 24 * time.Hour
 	// sayTime is for a client that is there, but does not read.
 	sayTime = time.Minute
 )
@@ -57,6 +58,11 @@ const (
 var (
 	pollInterval = time.Minute
 	waitTime     = 2 * time.Hour
+	// runTime ends a run that hangs or waits, or nobody could add to the
+	// repository again.
+	runTime = 24 * time.Hour
+	// drainTime is less than what stopTime leaves after interruptTime.
+	drainTime = 20 * time.Second
 )
 
 // pruner deletes the old backups of a repository. A client may have added
@@ -108,6 +114,12 @@ func (n *node) prune(w *counted, r *http.Request, st *store, t target, caller st
 		return errPruning
 	}
 	defer wr.pruning.Unlock()
+
+	// The hold of an earlier run, which would keep this one and its slot waiting.
+	if !wr.uploads.TryAcquire(1) {
+		return errPruning
+	}
+	wr.uploads.Release(1)
 
 	// It never has to grow, which would leave a copy. Read to the end, or the
 	// server would not see the client leave.
@@ -198,16 +210,14 @@ func (p *pruner) sayf(format string, args ...any) {
 // run verifies the repository and then deletes the snapshots that no rule keeps,
 // with their data. If it fails before it deletes, no snapshot and no data is
 // gone.
-func (p *pruner) run(ctx context.Context) error {
-	p.sayf("waiting for other prunes")
-
-	if err := p.slot.Acquire(ctx, 1); err != nil {
-		return context.Cause(ctx)
-	}
-	defer p.slot.Release(1)
-
+func (p *pruner) run(ctx context.Context) (err error) {
 	ctx, cancel := context.WithTimeoutCause(ctx, runTime, errTooLong)
 	defer cancel()
+
+	if err := p.takeSlot(ctx); err != nil {
+		return err
+	}
+	defer p.slot.Release(1)
 
 	if p.root == "" {
 		p.sayf("the only undo is the trash of the cloud")
@@ -215,28 +225,78 @@ func (p *pruner) run(ctx context.Context) error {
 		return err
 	}
 
-	// Before the hold, which would make a running backup fail.
-	if err := p.waitForClients(ctx); err != nil {
-		return err
-	}
-
 	// From here on no upload begins.
-	uploads := p.writesTo(p.name).uploads
-	if err := uploads.Acquire(ctx, everyUpload); err != nil {
+	if err := p.writesTo(p.name).uploads.Acquire(ctx, everyUpload); err != nil {
 		return context.Cause(ctx)
 	}
-	defer uploads.Release(everyUpload)
 
 	p.log.Info("hold taken")
-	defer p.log.Info("hold ended")
 
-	// Closed ahead of the hold, so nothing is deleted once clients add again.
-	socket, closeSocket, err := p.listen(ctx)
+	closeSocket := func() {}
+	defer func() { err = errors.Join(err, p.endHold(closeSocket)) }()
+
+	socket, stop, err := p.listen(ctx)
 	if err != nil {
 		return err
 	}
-	defer closeSocket()
 
+	closeSocket = stop
+
+	return p.work(ctx, socket)
+}
+
+// endHold lets clients add again once no change of this run is on its way to the
+// storage. It returns ahead of that if the storage hangs, because the slot is
+// for other repositories too.
+func (p *pruner) endHold(closeSocket func()) error {
+	drained := make(chan struct{})
+
+	go func() {
+		defer close(drained)
+
+		closeSocket()
+		p.writesTo(p.name).uploads.Release(everyUpload)
+		p.log.Info("hold ended")
+	}()
+
+	select {
+	case <-drained:
+		return nil
+	case <-time.After(drainTime):
+		return errDraining
+	}
+}
+
+// takeSlot returns when it is the turn of this run and no client is at work.
+// Clients would lose a backup to the hold, and must not keep the slot from
+// others while they work.
+func (p *pruner) takeSlot(ctx context.Context) error {
+	for {
+		if err := p.waitForClients(ctx); err != nil {
+			return err
+		}
+
+		p.sayf("waiting for other prunes")
+
+		if err := p.slot.Acquire(ctx, 1); err != nil {
+			return context.Cause(ctx)
+		}
+
+		live, err := p.liveLocks(ctx)
+		if err == nil && live == 0 {
+			return nil
+		}
+
+		p.slot.Release(1)
+
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// work is what restic does.
+func (p *pruner) work(ctx context.Context, socket string) error {
 	if err := p.checkDates(ctx, socket); err != nil {
 		return err
 	}
@@ -327,43 +387,22 @@ func (p *pruner) arrivals(ctx context.Context, typ string) (map[string]time.Time
 
 		return nil
 	}); err != nil {
-		return nil, fmt.Errorf("reading arrivals of %s: %w", typ, err)
+		// Else it says no more than that something was canceled.
+		return nil, fmt.Errorf("reading arrivals of %s: %w", typ, cmp.Or(context.Cause(ctx), err))
 	}
 
 	return times, nil
 }
 
-// waitForClients returns when there is no lock, and removes those that nobody
-// refreshes. restic unlock would go by hostname and PID, which another machine
-// may have too.
+// waitForClients returns when there is no lock.
 func (p *pruner) waitForClients(ctx context.Context) error {
 	ctx, cancel := context.WithTimeoutCause(ctx, waitTime, errClients)
 	defer cancel()
 
 	for {
-		locks, err := p.arrivals(ctx, typLocks)
-		if err != nil {
+		live, err := p.liveLocks(ctx)
+		if err != nil || live == 0 {
 			return err
-		}
-
-		live := 0
-
-		for lock, at := range locks {
-			if time.Since(at) <= lockAge {
-				live++
-
-				continue
-			}
-
-			p.sayf("removing the dead lock %s of %s", lock, at.Format(time.RFC3339))
-
-			if err := p.removeLock(ctx, lock); err != nil {
-				return err
-			}
-		}
-
-		if live == 0 {
-			return nil
 		}
 
 		p.sayf("waiting for clients: %d locks", live)
@@ -374,6 +413,33 @@ func (p *pruner) waitForClients(ctx context.Context) error {
 		case <-time.After(pollInterval):
 		}
 	}
+}
+
+// liveLocks counts the locks, and removes those that nobody refreshes. restic
+// unlock would go by hostname and PID, which another machine may have too.
+func (p *pruner) liveLocks(ctx context.Context) (int, error) {
+	locks, err := p.arrivals(ctx, typLocks)
+	if err != nil {
+		return 0, err
+	}
+
+	live := 0
+
+	for lock, at := range locks {
+		if time.Since(at) <= lockAge {
+			live++
+
+			continue
+		}
+
+		p.sayf("removing the dead lock %s of %s", lock, at.Format(time.RFC3339))
+
+		if err := p.removeLock(ctx, lock); err != nil {
+			return 0, err
+		}
+	}
+
+	return live, nil
 }
 
 func (p *pruner) removeLock(ctx context.Context, lock string) error {

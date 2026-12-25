@@ -335,7 +335,8 @@ func (p *pruner) work(ctx context.Context, socket string) error {
 	return nil
 }
 
-// deleted remembers what became of a delete.
+// deleted remembers what became of a delete, or that restic stored the object
+// again.
 func (p *pruner) deleted(t target, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()

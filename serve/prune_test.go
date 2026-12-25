@@ -1088,14 +1088,14 @@ until rm '%s' 2>/dev/null; do sleep 0.01; done`, restic, at, done))
 	var broken atomic.Bool
 
 	s.intercept(func(w http.ResponseWriter, r *http.Request, next storage) error {
-		if r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/data/") && broken.Load() {
+		if (r.Method == http.MethodDelete || r.Method == http.MethodPost) && strings.HasPrefix(r.URL.Path, "/data/") && broken.Load() {
 			return io.ErrUnexpectedEOF
 		}
 
 		return next.Serve(w, r)
 	})
 
-	for _, recovers := range []bool{true, false} {
+	for _, recovers := range []string{"DELETE", "", "POST"} {
 		running := s.inBackground(t.Context(), t, "mine")
 		require.Eventually(t, func() bool { return os.Rename(at, at+".seen") == nil }, 20*time.Second, 10*time.Millisecond)
 
@@ -1110,8 +1110,8 @@ until rm '%s' 2>/dev/null; do sleep 0.01; done`, restic, at, done))
 			},
 		}}
 
-		remove := func(content string) int {
-			req, err := http.NewRequestWithContext(t.Context(), http.MethodDelete, "http://x/s/mine/data/"+id(content), nil)
+		send := func(method, content string) int {
+			req, err := http.NewRequestWithContext(t.Context(), method, "http://x/s/mine/data/"+id(content), strings.NewReader(content))
 			require.NoError(t, err)
 
 			resp, err := client.Do(req)
@@ -1122,19 +1122,21 @@ until rm '%s' 2>/dev/null; do sleep 0.01; done`, restic, at, done))
 		}
 
 		broken.Store(true)
-		require.Equal(t, 502, remove("a"))
-		require.Equal(t, 502, remove("b"))
+		// restic deletes a pack that it could not store, and stores it again.
+		require.Equal(t, 502, send(http.MethodPost, "b"))
+		require.Equal(t, 502, send(http.MethodDelete, "a"))
+		require.Equal(t, 502, send(http.MethodDelete, "b"))
 		broken.Store(false)
-		require.Equal(t, 200, remove("a"))
+		require.Equal(t, 200, send(http.MethodDelete, "a"))
 
-		if recovers {
-			require.Equal(t, 200, remove("b"))
+		if recovers != "" {
+			require.Equal(t, 200, send(recovers, "b"))
 		}
 
 		require.NoError(t, os.WriteFile(done, nil, 0o600))
 
 		err = <-running
-		if recovers {
+		if recovers != "" {
 			require.NoError(t, err)
 		} else {
 			require.ErrorIs(t, err, prune.ErrFailed)

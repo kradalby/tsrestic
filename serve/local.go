@@ -57,7 +57,8 @@ func (p *pruner) serveLocal(w http.ResponseWriter, r *http.Request) {
 		err = errRule
 	default:
 		_, err = p.serve(res, r.WithContext(ctx), t)
-		if r.Method == http.MethodDelete {
+		// A pack that restic stores again after all is not one that is left.
+		if r.Method == http.MethodDelete || r.Method == http.MethodPost && err == nil {
 			p.deleted(t, err)
 		}
 	}

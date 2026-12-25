@@ -38,14 +38,19 @@ Grants in the tailnet policy decide everything. The server has no list of reposi
 - No action deletes: `restic forget`, `restic prune` and `restic key add` get a 403.
 - A repository is `<store>/<repo>`. `*` matches inside one part, as in `disk/*`. Never
   grant `append` with it: the client could create repositories without end.
-- A backup needs both actions. A client with only `read` needs `--no-lock`.
+- `prune` alone still shows a client the host names, paths and times of the snapshots, in what
+  the prune prints.
+- A backup needs `read` and `append`. A client with only `read` needs `--no-lock`.
 - Grants add up, but one with a mistake in it denies its clients everything.
 
 ```sh
 export RESTIC_REPOSITORY=rest:http://restic/disk/web/
 restic init
-restic --retry-lock 2h backup /srv # waits for a prune
+restic --retry-lock 2h backup /srv # waits for the lock of a prune
 ```
+
+`--retry-lock` does not cover an upload that a prune refuses: restic gives up on that after
+15 minutes. So the timer of a backup should run all of it again after a failure.
 
 ## Run
 
@@ -166,6 +171,7 @@ systemd.services.restic-prune = {
     Type = "oneshot";
     ExecStart = "${pkgs.tsrestic}/bin/tsrestic prune --password-file %d/password https://restic.example.ts.net/disk/web";
     LoadCredential = "password:/run/agenix/restic-web";
+    TimeoutStartSec = "25h"; # the server ends a run after 24
     Restart = "on-failure";
     RestartSec = "40min"; # by then a lock that a crash left is old enough to remove
   };
@@ -174,7 +180,14 @@ systemd.services.restic-prune = {
 
 `/metrics` has `tsrestic_prune_success` (0 or 1) and
 `tsrestic_prune_last_run_timestamp_seconds`. A restart of the server forgets both until the
-next run, so alert on `max_over_time(...[14d])`.
+next run. Alert on both, because the timestamp counts failed runs too:
+
+```promql
+last_over_time(tsrestic_prune_success[14d]) == 0
+time() - last_over_time(tsrestic_prune_last_run_timestamp_seconds[14d]) > 8 * 24 * 3600
+```
+
+A repository whose timer never ran has neither. `absent_over_time` finds it by its labels.
 
 ## By hand
 
@@ -195,6 +208,8 @@ A person must remove these from the storage itself:
   module allows 3 GiB for the server and `restic` together: raise `MemoryMax` of the unit
   for a big repository. If memory runs out, the kernel kills `restic` first: the prune
   fails and the server goes on.
+- `restic` runs with the rights of the server, on data that clients made. Its socket opens one
+  repository, but a bug in `restic` could give a client all of them.
 - Jotta ignores case: `jotta/web` and `jotta/Web` are one repository, but two in a grant.
 - Never run the old rest-server on the same files once something prunes. It knows no hold.
 - During a prune, root on the server can read the password from the memory of `tsrestic` or

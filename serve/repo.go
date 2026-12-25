@@ -52,12 +52,11 @@ type store struct {
 // writes keeps the uploads to one repository apart.
 type writes struct {
 	slots chan struct{}
-	// holder is locked by whoever has the hold or waits for it.
-	holder sync.Mutex
-	// uploads counts what clients add. A hold takes all of it.
+	// pruning is locked from the call for a prune to its end.
+	pruning sync.Mutex
+	// uploads counts what clients add. A prune takes all of it, which is its hold
+	// on the repository.
 	uploads *semaphore.Weighted
-	// deletes is locked unless a hold stands.
-	deletes sync.RWMutex
 
 	mu      sync.Mutex
 	running map[string]bool
@@ -95,8 +94,8 @@ type repository struct {
 
 	name    string
 	storage storage
-	// local is set for requests from the socket. They neither wait for clients
-	// nor stop for a hold.
+	// local is set for the server itself and for the restic of a prune. They
+	// neither wait for clients nor stop for a hold.
 	local bool
 }
 
@@ -127,7 +126,6 @@ func (s *store) writesTo(repo string) *writes {
 			uploads: semaphore.NewWeighted(everyUpload),
 			running: map[string]bool{},
 		}
-		w.deletes.Lock()
 
 		s.writes[repo] = w
 	}
@@ -201,6 +199,20 @@ func (s *store) checkMounted() error {
 	}
 
 	return nil
+}
+
+// exists returns an error unless there is a repository.
+func (r *repository) exists(ctx context.Context) error {
+	if err := r.checkMounted(); err != nil {
+		return err
+	}
+
+	size, err := r.stat(ctx, target{typ: typConfig})
+	if err == nil && size < 0 {
+		return errNoRepo
+	}
+
+	return err
 }
 
 // sync makes sure that an object is still there after a power loss.

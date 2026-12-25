@@ -1,5 +1,5 @@
 // Command tsrestic serves restic repositories over Tailscale to clients that
-// may add to them, but not delete from them. It also prunes them.
+// may add to them, but not delete from them. Clients use it to ask for a prune.
 package main
 
 import (
@@ -25,6 +25,8 @@ import (
 	"github.com/kradalby/tsrestic/serve"
 )
 
+var errPruneArgs = errors.New("prune needs --password-file and one URL")
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	err := run(ctx, os.Args[1:], os.Stderr)
@@ -42,7 +44,7 @@ func run(ctx context.Context, args []string, stderr io.Writer) error {
 		Name:        "tsrestic",
 		Usage:       "tsrestic <command>",
 		ShortHelp:   "append-only restic repositories over Tailscale",
-		Subcommands: []*ff.Command{newServeCmd(stderr), newPruneCmd(stderr)},
+		Subcommands: []*ff.Command{newServeCmd(stderr), newPruneCmd()},
 	}
 
 	err := root.ParseAndRun(ctx, args)
@@ -66,9 +68,6 @@ func newServeCmd(stderr io.Writer) *ff.Command {
 		ShortHelp: "join the tailnets and serve",
 		Flags:     flags,
 		Exec: func(ctx context.Context, _ []string) error {
-			// The local socket exists for a moment before it gets its mode.
-			syscall.Umask(0o077)
-
 			level := slog.LevelInfo
 			if *verbose {
 				level = slog.LevelDebug
@@ -101,26 +100,26 @@ func newServeCmd(stderr io.Writer) *ff.Command {
 	}
 }
 
-func newPruneCmd(stderr io.Writer) *ff.Command {
+func newPruneCmd() *ff.Command {
 	flags := ff.NewFlagSet("prune")
-	o := prune.Options{Log: slog.New(slog.NewTextHandler(stderr, nil))}
-	flags.StringVar(&o.Tailnet, 0, "tailnet", "", "tailnet that the store belongs to")
-	flags.StringVar(&o.PasswordFile, 0, "password-file", "", "file with the password of the repository")
-	flags.StringVar(&o.Socket, 0, "socket", "/run/tsrestic/local.sock", "local socket of the server")
-	flags.StringVar(&o.UndoPath, 0, "undo-path", "", "directory whose ZFS dataset must have a recent snapshot; leave out for a cloud with a trash")
-	flags.IntVar(&o.ReadParts, 0, "read-parts", 1, "read the data in this many weekly parts")
+	path := flags.StringLong("password-file", "", "file with the password of the repository")
 
 	return &ff.Command{
 		Name:      "prune",
-		Usage:     "tsrestic prune --tailnet NAME --password-file FILE [FLAGS] <store>/<repo> --keep-daily=N|--keep-within=DURATION ...",
-		ShortHelp: "verify a repository, then forget and prune",
+		Usage:     "tsrestic prune --password-file FILE https://<host>/<store>/<repo>",
+		ShortHelp: "ask the server to verify a repository and delete its old snapshots",
 		Flags:     flags,
 		Exec: func(ctx context.Context, args []string) error {
-			if len(args) > 0 {
-				o.Repo, o.Keep = args[0], args[1:]
+			if len(args) != 1 || *path == "" {
+				return errPruneArgs
 			}
 
-			return prune.Run(ctx, o)
+			password, err := os.ReadFile(*path)
+			if err != nil {
+				return fmt.Errorf("reading the password: %w", err)
+			}
+
+			return prune.Ask(ctx, args[0], password, os.Stdout)
 		},
 	}
 }

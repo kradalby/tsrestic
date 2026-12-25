@@ -7,7 +7,8 @@ LIST = "application/vnd.x.restic.rest.v2"
 
 def grant(client, app):
     """An app opens no port, so each grant also has ip, as in production."""
-    return {"src": [f"tag:{client}"], "dst": ["tag:server"], "ip": ["tcp:80"], "app": app}
+    ip = ["tcp:80", "tcp:443"]
+    return {"src": [f"tag:{client}"], "dst": ["tag:server"], "ip": ip, "app": app}
 
 
 def allow(client, action, repo):
@@ -43,6 +44,11 @@ def start_server(*tailnets):
         f"http://{t.wait_until_succeeds('tailscale ip -4 restic').strip()}"
         for t in tailnets
     ]
+
+
+def runs():
+    """How many prunes the server has started."""
+    return int(server.succeed("journalctl -u tsrestic | grep -c 'prune asked for' || true"))
 
 
 def files(root="/srv"):

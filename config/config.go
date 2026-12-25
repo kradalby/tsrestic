@@ -29,8 +29,6 @@ const envPrefix = "TSRESTIC_"
 type Config struct {
 	// StateDir holds the tsnet state of each tailnet.
 	StateDir string `koanf:"state_dir"`
-	// LocalSocket is a unix socket for the group of the service.
-	LocalSocket string `koanf:"local_socket"`
 	// RcloneConfig is the configuration file of rclone, which writes renewed
 	// logins back to it.
 	RcloneConfig string `koanf:"rclone_config"`
@@ -112,10 +110,7 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("reading environment: %w", err)
 	}
 
-	cfg := Config{
-		StateDir:    "/var/lib/tsrestic",
-		LocalSocket: "/run/tsrestic/local.sock",
-	}
+	cfg := Config{StateDir: "/var/lib/tsrestic"}
 
 	err = k.UnmarshalWithConf("", &cfg, koanf.UnmarshalConf{DecoderConfig: &mapstructure.DecoderConfig{
 		// A misspelled key must not pass for one that is not set.
@@ -161,8 +156,8 @@ func (c *Config) check() error {
 		return errors.New("no tailnet")
 	}
 
-	if !filepath.IsAbs(c.StateDir) || !filepath.IsAbs(c.LocalSocket) {
-		return errors.New("state_dir and local_socket must be absolute")
+	if !filepath.IsAbs(c.StateDir) {
+		return errors.New("state_dir must be absolute")
 	}
 
 	if c.RcloneConfig != "" && !filepath.IsAbs(c.RcloneConfig) {

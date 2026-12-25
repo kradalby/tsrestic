@@ -19,6 +19,7 @@ func TestParse(t *testing.T) {
 		"/s/r/locks/" + x:        {"s", "r", "locks", x},
 		"/s/r/snapshots/" + x:    {"s", "r", "snapshots", x},
 		"/s/r/?create=true":      {"s", "r", "create", ""},
+		"/s/r/?prune=true":       {"s", "r", "prune", ""},
 		"/S.1/" + strings.Repeat("r", 128) + "/config": {"S.1", strings.Repeat("r", 128), "config", ""},
 	} {
 		got, ok := parse(uri)
@@ -43,6 +44,8 @@ func hostilePaths(repo, typ, id string) []string {
 		"/" + repo + "?create=true", "/" + repo + "/?create=false", "/" + repo + "/?create=true&", "/" + repo + "/?create=true&create=true",
 		"/" + repo + "/?x&create=true", "/" + repo + "/?create", "/" + repo + "/?", "/" + repo + "/?create=%74rue", "/" + repo + "/create",
 		"/" + repo + "/create/" + id, "/" + repo + "/config?create=true", "/" + repo + "/" + typ + "/?create=true", "/s/?create=true",
+		"/s/?prune=true", "/" + repo + "?prune=true", "/" + repo + "/?prune=false", "/" + repo + "/?create=true&prune=true", "/" + repo + "/prune",
+		"/" + repo + "/?prune=true&keep=0", "/" + repo + "/" + typ + "/?prune=true",
 		"/" + repo + "/config/", "/" + repo + "/config?x", "/" + repo + "/Config",
 		"/" + repo + "/" + typ, "/" + repo + "/" + typ + "//" + id,
 		"/" + repo + "/" + typ + "/" + id[:2], "/" + repo + "/" + typ + "/" + id[:2] + "/" + id,

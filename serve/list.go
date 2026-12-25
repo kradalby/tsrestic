@@ -12,22 +12,15 @@ import (
 	"github.com/kradalby/tsrestic/config"
 )
 
-// list writes the names and sizes of a type's objects as they come, and with
-// arrivals the time of each.
-func list(ctx context.Context, w io.Writer, s storage, typ string, arrivals bool) error {
+// list writes the names and sizes of a type's objects as they come.
+func list(ctx context.Context, w io.Writer, s storage, typ string) error {
 	sep := "["
 
-	if err := s.Each(ctx, typ, func(name string, size int64, at time.Time) error {
-		object := struct {
-			Name string     `json:"name"`
-			Size int64      `json:"size"`
-			Time *time.Time `json:"time,omitempty"`
-		}{Name: name, Size: size}
-		if arrivals {
-			object.Time = &at
-		}
-
-		blob, err := json.Marshal(object)
+	if err := s.Each(ctx, typ, func(name string, size int64, _ time.Time) error {
+		blob, err := json.Marshal(struct {
+			Name string `json:"name"`
+			Size int64  `json:"size"`
+		}{name, size})
 		if err != nil {
 			return fmt.Errorf("listing %s: %w", typ, err)
 		}

@@ -86,6 +86,9 @@ func TestActions(t *testing.T) {
 	// What a grant opens only while there is no config.
 	frozen := []string{"POST config", "POST keys/id", "POST ?create=true"}
 
+	// No rules are configured, so a call for a prune gets no further than that.
+	const prune = "POST ?prune=true"
+
 	// send returns the status, and the reason if the request is refused.
 	send := func(method, path, content string) (int, string) {
 		t.Helper()
@@ -118,11 +121,13 @@ func TestActions(t *testing.T) {
 		"read":        {`{"action":["read"],"repo":["s/mine"]}`},
 		"append":      {`{"action":["append"],"repo":["s/mine"]}`},
 		"read append": {both},
+		"prune":       {`{"action":["prune"],"repo":["s/mine"]}`},
+		"read, other": {`{"action":["prune"],"repo":["s/other"]}`, `{"action":["read"],"repo":["s/mine"]}`},
 		"":            nil,
 	} {
-		for _, typ := range []string{"config", "?create=true", "data", "index", "keys", "locks", "snapshots"} {
+		for _, typ := range []string{"config", "?create=true", "?prune=true", "data", "index", "keys", "locks", "snapshots"} {
 			for _, name := range []string{"", "/", "/id"} {
-				if (typ == "config" || typ == "?create=true") != (name == "") {
+				if (typ == "config" || strings.HasPrefix(typ, "?")) != (name == "") {
 					continue
 				}
 
@@ -139,6 +144,10 @@ func TestActions(t *testing.T) {
 					refusedFor := "read"
 					if slices.Contains(frozen, request) {
 						refusedFor = "append"
+					}
+
+					if request == prune {
+						refusedFor = "prune"
 					}
 
 					switch {
@@ -290,7 +299,9 @@ func TestRead(t *testing.T) {
 
 		object := "/data/" + id("0123456789")
 
-		for prefix, h := range map[string]http.Handler{"/s/mine": node, "/n/s/mine": s.Local(nil)} {
+		for _, h := range []http.Handler{node, http.HandlerFunc(s.pruner(t).serveLocal)} {
+			const prefix = "/s/mine"
+
 			rec := get(h, "GET", prefix+object, "Range", "bytes=2-4")
 			require.Equal(t, 206, rec.Code)
 			require.Equal(t, "234", rec.Body.String())
@@ -318,10 +329,7 @@ func TestReadTrouble(t *testing.T) {
 		require.Equal(t, 200, s.add(t, "data", "x"))
 		require.NoError(t, os.Chmod(s.file("data", id("x")), 0))
 
-		srv := httptest.NewServer(s.Local(nil))
-		t.Cleanup(srv.Close)
-
-		local := &site{url: srv.URL, addr: srv.Listener.Addr().String()}
+		local := newLocal(t, s)
 		object, missing := "/data/"+id("x"), "/data/"+id("y")
 		faults := 1.0
 
@@ -333,15 +341,15 @@ func TestReadTrouble(t *testing.T) {
 
 		request := func(path string) string { return "GET " + path + " HTTP/1.1\r\nHost: x\r\n\r\n" }
 		require.Equal(t, want, s.raw(t, request("/s/mine"+object)))
-		require.Equal(t, want, local.raw(t, request("/n/s/mine"+object)))
+		require.Equal(t, want, local.raw(t, request("/s/mine"+object)))
 		require.Equal(t, 404, first(s.do(t, http.MethodGet, "/s/mine"+missing, "")))
 		require.Equal(t, 404, first(s.do(t, http.MethodHead, "/s/mine"+missing, "")))
-		require.Equal(t, 404, first(local.do(t, http.MethodGet, "/n/s/mine"+missing, "")))
+		require.Equal(t, 404, first(local.do(t, http.MethodGet, "/s/mine"+missing, "")))
 
 		if backend == "disk" {
 			require.NoError(t, os.Remove(filepath.Join(s.root, "s", "mine", "locks")))
 			require.Equal(t, 502, first(s.do(t, http.MethodGet, "/s/mine/locks/", "")))
-			require.Equal(t, 502, first(local.do(t, http.MethodGet, "/n/s/mine/locks/", "")))
+			require.Equal(t, 502, first(local.do(t, http.MethodGet, "/s/mine/locks/", "")))
 
 			faults = 2
 		}

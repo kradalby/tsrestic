@@ -24,7 +24,6 @@ func load(t *testing.T, text string) (*Config, error) {
 const example = `
 // Written by hand, so with all that HuJSON adds.
 {
-  "local_socket":  "/run/tsrestic/local.sock",
   "rclone_config": "/var/lib/tsrestic/rclone.conf", // must be writable
   "login_token_files": { "Jotta": "/run/credentials/tsrestic.service/jotta-Jotta" },
   "tailnets": {
@@ -57,14 +56,13 @@ const example = `
 `
 
 // generated is the example as builtins.toJSON writes it.
-const generated = `{"local_socket":"/run/tsrestic/local.sock","login_token_files":{"Jotta":"/run/credentials/tsrestic.service/jotta-Jotta"},"rclone_config":"/var/lib/tsrestic/rclone.conf","tailnets":{` +
+const generated = `{"login_token_files":{"Jotta":"/run/credentials/tsrestic.service/jotta-Jotta"},"rclone_config":"/var/lib/tsrestic/rclone.conf","tailnets":{` +
 	`"home":{"auth_key_file":"/run/credentials/tsrestic.service/tskey-home","cap":"example.com/cap/tsrestic","hostname":"restic-tjoda","ops":true,"stores":{"jotta":{"rclone":"Jotta:"},"tjoda":{"path":"/nowhere/restic","prune":{"db":{"keep":["--keep-weekly=5"],"read_parts":3},"web":{"keep":["--keep-daily=7","--keep-within=14d"]}}}}},` +
 	`"other":{"cap":"example.org/cap/tsrestic","control_url":"https://headscale.example.com","hostname":"restic-tjoda","prune_https":false,"stores":{"tjoda":{"path":"/nowhere/restic-other"}}}}}`
 
 func TestLoad(t *testing.T) {
 	want := &Config{
 		StateDir:     "/var/lib/tsrestic",
-		LocalSocket:  "/run/tsrestic/local.sock",
 		RcloneConfig: "/var/lib/tsrestic/rclone.conf",
 		LoginTokenFiles: map[string]string{
 			"Jotta": "/run/credentials/tsrestic.service/jotta-Jotta",
@@ -100,9 +98,8 @@ func TestLoad(t *testing.T) {
 	}
 
 	t.Setenv("TSRESTIC_STATE_DIR", "/state")
-	t.Setenv("TSRESTIC_LOCAL_SOCKET", "/run/other.sock")
 
-	want.StateDir, want.LocalSocket = "/state", "/run/other.sock"
+	want.StateDir = "/state"
 	got, err := load(t, example)
 	require.NoError(t, err)
 	require.Empty(t, cmp.Diff(want, got))
@@ -275,7 +272,6 @@ func TestRefused(t *testing.T) {
 		"both":                {cloud, `"rclone": "Jotta:a"`, `"rclone": "Jotta:a", "path": "/nowhere/a"`},
 		"relative path":       {disk, "/nowhere/a", "nowhere/a"},
 		"relative state":      {disk, `{"tailnets"`, `{"state_dir": "x", "tailnets"`},
-		"relative socket":     {disk, `{"tailnets"`, `{"local_socket": "x", "tailnets"`},
 		"prune, no rule":      {disk, `"/nowhere/a"`, `"/nowhere/a", "prune": {"web": {}}`},
 		"prune, null":         {disk, `"/nowhere/a"`, `"/nowhere/a", "prune": {"web": null}`},
 		"prune, bad rule":     {disk, `"/nowhere/a"`, `"/nowhere/a", "prune": {"web": {"keep": ["--keep-last=1"]}}`},

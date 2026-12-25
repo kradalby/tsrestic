@@ -168,23 +168,15 @@ func failure(b *body, err error, code int) error {
 	}
 }
 
-// remove deletes an object. All but a lock need a hold: whoever lost it, by a
-// restart of the server, decides on a view that uploads have made old.
-func (r *repository) remove(req *http.Request, t target) error {
+// remove deletes an object. For clients action lets it be a lock.
+func (r *repository) remove(ctx context.Context, t target) error {
 	w := r.writesTo(r.name)
 
-	done, err := r.beginWrite(req.Context(), w, t)
+	done, err := r.beginWrite(ctx, w, t)
 	if err != nil {
 		return err
 	}
 	defer done()
-
-	if t.typ != typLocks {
-		if !w.deletes.TryRLock() {
-			return errNotHeld
-		}
-		defer w.deletes.RUnlock()
-	}
 
 	// Not while the same object is on its way in.
 	release, err := w.claim(t)
@@ -193,7 +185,7 @@ func (r *repository) remove(req *http.Request, t target) error {
 	}
 	defer release()
 
-	ctx, cancel := detach(req.Context())
+	ctx, cancel := detach(ctx)
 	defer cancel()
 
 	if err := r.mayWrite(ctx, t); err != nil {
@@ -377,24 +369,25 @@ var (
 	errRule     = &refusal{http.StatusForbidden, "rule", "this server only adds: no delete, no overwrite"}
 	errNoRepo   = &refusal{http.StatusNotFound, "rule", "no such repository"}
 	// Not a 404, of which restic says that the object does not exist.
-	errNoConfig  = &refusal{http.StatusForbidden, "rule", "repository has no config: init comes first"}
-	errListV1    = &refusal{http.StatusBadRequest, "rule", "only version 2 of the list API"}
-	errExists    = &refusal{http.StatusForbidden, "rule", "object exists"}
-	errNoLength  = &refusal{http.StatusLengthRequired, "rule", "Content-Length is required"}
-	errTooLarge  = &refusal{http.StatusRequestEntityTooLarge, "rule", "object is too large"}
-	errContent   = &refusal{http.StatusBadRequest, "rule", "content does not match the name"}
-	errHeld      = &refusal{http.StatusServiceUnavailable, "held", "repository is held for a prune: try again later"}
-	errHeldTwice = &refusal{http.StatusConflict, "held", "repository is held already"}
-	// Not a 503: restic must not try again until somebody else has a hold.
-	errNotHeld   = &refusal{http.StatusForbidden, "held", "deleting needs a hold on the repository"}
-	errUnmounted = &refusal{http.StatusServiceUnavailable, "unmounted", "store is not there"}
-	errBusy      = &refusal{http.StatusServiceUnavailable, "busy", "try again soon"}
-	errAborted   = &refusal{http.StatusBadRequest, "aborted", "upload ended early"}
-	errWhoIs     = &refusal{http.StatusServiceUnavailable, "whois", "caller cannot be looked up"}
-	errFull      = &refusal{http.StatusInsufficientStorage, "full", "storage is full"}
-	errDamaged   = &refusal{http.StatusBadGateway, "damaged", "stored object is damaged"}
-	errCutShort  = &refusal{http.StatusBadGateway, "cut_short", "download ended early"}
-	errBackend   = &refusal{http.StatusBadGateway, "storage", "storage failed"}
+	errNoConfig   = &refusal{http.StatusForbidden, "rule", "repository has no config: init comes first"}
+	errListV1     = &refusal{http.StatusBadRequest, "rule", "only version 2 of the list API"}
+	errExists     = &refusal{http.StatusForbidden, "rule", "object exists"}
+	errNoLength   = &refusal{http.StatusLengthRequired, "rule", "Content-Length is required"}
+	errTooLarge   = &refusal{http.StatusRequestEntityTooLarge, "rule", "object is too large"}
+	errContent    = &refusal{http.StatusBadRequest, "rule", "content does not match the name"}
+	errHeld       = &refusal{http.StatusServiceUnavailable, "held", "repository is held for a prune: try again later"}
+	errPruning    = &refusal{http.StatusConflict, "held", "a prune of the repository is running"}
+	errPlain      = &refusal{http.StatusForbidden, "rule", "a prune needs https"}
+	errNoPrune    = &refusal{http.StatusForbidden, "rule", "the server has no prune rules for the repository"}
+	errNoPassword = &refusal{http.StatusBadRequest, "rule", "no password"}
+	errUnmounted  = &refusal{http.StatusServiceUnavailable, "unmounted", "store is not there"}
+	errBusy       = &refusal{http.StatusServiceUnavailable, "busy", "try again soon"}
+	errAborted    = &refusal{http.StatusBadRequest, "aborted", "upload ended early"}
+	errWhoIs      = &refusal{http.StatusServiceUnavailable, "whois", "caller cannot be looked up"}
+	errFull       = &refusal{http.StatusInsufficientStorage, "full", "storage is full"}
+	errDamaged    = &refusal{http.StatusBadGateway, "damaged", "stored object is damaged"}
+	errCutShort   = &refusal{http.StatusBadGateway, "cut_short", "download ended early"}
+	errBackend    = &refusal{http.StatusBadGateway, "storage", "storage failed"}
 	// Nobody gets an answer to these two.
 	errConns       = &refusal{http.StatusServiceUnavailable, "connections", "too many connections"}
 	errClientConns = &refusal{http.StatusServiceUnavailable, "client_connections", "too many connections from one client"}

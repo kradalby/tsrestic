@@ -10,10 +10,14 @@ let
 in
 rec {
   client =
-    { pkgs, ... }:
+    { config, pkgs, ... }:
     {
-      imports = [ testkitPeer ];
+      imports = [
+        testkitPeer
+        module # for its package
+      ];
       environment.systemPackages = [
+        config.services.tsrestic.package
         pkgs.restic
         pkgs.python3
       ];

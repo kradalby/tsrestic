@@ -5,8 +5,9 @@ to its repository and read it, but not delete or change what is there. So whoeve
 into the machine cannot destroy its backups.
 
 - `tsrestic serve` joins one or more tailnets and stores repositories on disk or in
-  Jottacloud. It knows no repository password.
-- `tsrestic prune` runs beside it, checks one repository and deletes its old snapshots.
+  Jottacloud. It stores no repository password.
+- `tsrestic prune` runs on a client, and asks the server to check its repository and delete
+  old snapshots.
 
 ## Access
 
@@ -16,10 +17,13 @@ Grants in the tailnet policy decide everything. The server has no list of reposi
 {
   "src": ["tag:web"],
   "dst": ["tag:tsrestic"],
-  "ip": ["tcp:80"], // app alone opens no port
+  "ip": ["tcp:80", "tcp:443"], // app alone opens no port. 443 is for prune
   "app": {
     "kradalby.no/cap/tsrestic": [
-      { "action": ["read", "append"], "repo": ["disk/web", "jotta/web"] },
+      {
+        "action": ["read", "append", "prune"],
+        "repo": ["disk/web", "jotta/web"],
+      },
     ],
   },
 }
@@ -29,8 +33,9 @@ Grants in the tailnet policy decide everything. The server has no list of reposi
 | -------- | -------------------------------------------------------------------- |
 | `read`   | fetch and list files                                                 |
 | `append` | add new files, create a repository that does not exist, remove locks |
+| `prune`  | start the prune that the server has configured, see below            |
 
-- No action deletes: `forget`, `prune` and `key add` get a 403.
+- No action deletes: `restic forget`, `restic prune` and `restic key add` get a 403.
 - A repository is `<store>/<repo>`. `*` matches inside one part, as in `disk/*`. Never
   grant `append` with it: the client could create repositories without end.
 - A backup needs both actions. A client with only `read` needs `--no-lock`.
@@ -56,8 +61,17 @@ restic --retry-lock 2h backup /srv # waits for a prune
       "auth_key_file": "/run/agenix/tsrestic-home", // for the first login
       "cap": "kradalby.no/cap/tsrestic",
       "ops": true, // /metrics and /debug, for kradalby.no/cap/ops
+      "prune_https": true, // the default
       "stores": {
-        "disk": { "path": "/storage/restic" },
+        "disk": {
+          "path": "/storage/restic",
+          "prune": {
+            "web": {
+              "keep": ["--keep-daily=7", "--keep-within=14d"],
+              "read_parts": 1,
+            },
+          },
+        },
         "jotta": { "rclone": "Jotta:" }, // or "Jotta:folder"
       },
     },
@@ -91,59 +105,73 @@ services.tsrestic = {
 
 ## Prune
 
-A repository is pruned only if it is listed. Each gets a unit `tsrestic-prune-<name>`.
+A client asks for it, and sends its password along. The server keeps no password: it has
+this one in memory until the run ends. The client has no say in what is deleted.
+
+```sh
+tsrestic prune --password-file /run/agenix/restic-web https://restic.example.ts.net/disk/web
+```
+
+It prints what the server does. The exit code is 0 only if all went well. HTTPS needs the
+full name of the server, and its first call may fail while the certificate is made.
+
+The server has the rules. A repository without any is never pruned:
 
 ```nix
-services.tsrestic = {
-  prune.web = {
-    tailnet = "home";
-    store = "disk";
-    repo = "web";
-    passwordFile = "/run/agenix/restic-web";
-    keep = { daily = 7; weekly = 5; within = "14d"; };
-    readParts = 1; # weeks over which to read all data, for a slow cloud
-    startAt = "weekly"; # not more often than once in three days
-  };
-  textfileDirectory = "/var/lib/prometheus-node-exporter-textfile";
+services.tsrestic.prune.web = {
+  tailnet = "home";
+  store = "disk";
+  repo = "web";
+  keep = { daily = 7; weekly = 5; within = "14d"; };
+  readParts = 1; # weeks over which to read all data, for a slow cloud
 };
 ```
 
 `keep` has no `last`, or a client could push out good snapshots with a few new ones.
+Without the module, `restic` must be in `PATH`, and `zfs` for a disk.
+
+A prune over plain HTTP is refused. Set `prune_https` of a tailnet to `false` only if its
+control server gives no certificates: then only WireGuard protects the password.
+
 A run stops at the first step that fails:
 
-1. Look for an undo. A disk needs a ZFS snapshot less than 25 hours old.
-2. Wait up to 2 hours for client locks. Remove those older than 35 minutes.
-3. Take a hold: uploads get a 503 until the run ends.
-4. Compare the time in each snapshot with its arrival. They may differ by 48 hours. One
+1. Wait for the prune of another repository. A second call for the same one gets a 409.
+2. Look for an undo. A disk needs a ZFS snapshot less than 25 hours old.
+3. Wait up to 2 hours for client locks. Remove those older than 35 minutes.
+4. Take a hold: uploads get a 503 until the run ends.
+5. Compare the time in each snapshot with its arrival. They may differ by 48 hours. One
    that differs more stops every run until a person removes it.
-5. `restic repair index --read-all-packs`, because a client can forge an index.
-6. `restic check` on all data, or on this week's part.
-7. `restic forget`, then `restic prune`. No backup is deleted before this.
+6. `restic repair index --read-all-packs`, because a client can forge an index.
+7. `restic check` on all data, or on this week's part.
+8. `restic forget`, then `restic prune`. No backup is deleted before this.
 
-A failed run starts once more after 40 minutes, and one that a power loss cut off
-40 minutes after boot. systemd allows two starts in three days. After two failures, run
-`systemctl reset-failed tsrestic-prune-web` before a start by hand.
+It also stops, and removes its lock, when the client leaves, when the server stops, and
+after 24 hours. So run it from a timer that tries again:
 
-`textfileDirectory` is for node_exporter: `tsrestic_prune_success` (0 or 1) and
-`tsrestic_prune_last_run_timestamp_seconds`.
+```nix
+systemd.services.restic-prune = {
+  startAt = "weekly";
+  startLimitBurst = 2;
+  startLimitIntervalSec = 3 * 24 * 60 * 60;
+  serviceConfig = {
+    Type = "oneshot";
+    ExecStart = "${pkgs.tsrestic}/bin/tsrestic prune --password-file %d/password https://restic.example.ts.net/disk/web";
+    LoadCredential = "password:/run/agenix/restic-web";
+    Restart = "on-failure";
+    RestartSec = "40min"; # by then a lock that a crash left is old enough to remove
+  };
+};
+```
+
+`/metrics` has `tsrestic_prune_success` (0 or 1) and
+`tsrestic_prune_last_run_timestamp_seconds`. A restart of the server forgets both until the
+next run, so alert on `max_over_time(...[14d])`.
 
 ## By hand
 
-`/run/tsrestic/local.sock` opens every repository to root and group `restic`, without a
-grant. A delete also needs a hold, which lasts as long as this command:
+A person must remove these from the storage itself:
 
-```sh
-curl -fsSN --unix-socket /run/tsrestic/local.sock -X POST http://x/-/hold/home/disk/web
-```
-
-When the journal of `tsrestic` says `hold taken`, use another terminal, then stop `curl`:
-
-```sh
-restic -r rest:http+unix:///run/tsrestic/local.sock:/home/disk/web/ forget <snapshot>
-```
-
-A person must remove these leftovers from the storage itself:
-
+- `snapshots/<id>` with a doubtful time, as step 5 names it.
 - `locks/*-tmp-*`, from a restic that was killed while it used the directory without the
   server. It blocks every prune.
 - `keys/*` without a `config`, from an interrupted `restic init`. It blocks the next one.
@@ -152,14 +180,16 @@ A person must remove these leftovers from the storage itself:
 ## Limits
 
 - One client can have 12 connections open, and all clients together 32. The server hangs
-  up on the rest, and restic tries again for 15 minutes. `local.sock` has no limit.
-- This keeps the server within the 1 GiB that the NixOS module gives it. Without the
-  module, set `GOMEMLIMIT=800MiB`.
+  up on the rest, and restic tries again for 15 minutes.
+- This keeps the server within 1 GiB. Without the module, set `GOMEMLIMIT=800MiB`.
+- A prune needs about 0.5 GiB for each million blobs, and only one runs at a time. The
+  module allows 3 GiB for the server and `restic` together: raise `MemoryMax` of the unit
+  for a big repository. If the kernel kills `restic`, the prune fails and the server goes on.
 - Jotta ignores case: `jotta/web` and `jotta/Web` are one repository, but two in a grant.
 - With `readParts = 3`, a forged pack can pass for up to 3 weeks.
-- Never run the old rest-server on the same files once a prune timer is on. It knows no
-  hold.
-- The group of a prune unit opens the socket for every repository. Only the password
-  limits the unit to one.
+- Never run the old rest-server on the same files once something prunes. It knows no hold.
+- During a prune, root on the server can read the password from the memory of `tsrestic` or
+  `restic`. The module keeps it out of swap and core dumps. Go does not wipe every copy, so
+  it may stay in memory for longer than the run.
 
 `nix flake check` runs all tests. Licence: EUPL-1.2.

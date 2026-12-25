@@ -22,6 +22,8 @@ in
           settings.rclone_config = "/var/lib/tsrestic/rclone.conf";
           settings.tailnets.alpha = {
             ops = true;
+            # The other value is in grants.nix.
+            prune_https = false;
             # Its disk does not mount. Nothing else may notice.
             stores.gone.path = "/srv/gone";
             stores.jotta.rclone = "Jotta:";
@@ -32,7 +34,6 @@ in
               tailnet = "alpha";
               store = "disk";
               repo = "pruned";
-              passwordFile = "/root/pruned.password";
               keep = {
                 daily = 1;
                 within = "1h";
@@ -42,18 +43,9 @@ in
               tailnet = "alpha";
               store = "gone";
               repo = "any";
-              passwordFile = "/root/pruned.password";
               keep.daily = 1;
             };
           };
-          textfileDirectory = "/var/lib/textfile";
-        };
-        systemd = {
-          tmpfiles.rules = [ "d /var/lib/textfile 0755 root root" ];
-          services = lib.genAttrs [ "tsrestic-prune-web" "tsrestic-prune-gone" ] (_: {
-            serviceConfig.RestartSec = lib.mkForce "5s";
-          });
-          timers.tsrestic-prune-web-resume.timerConfig.OnBootSec = lib.mkForce "2min";
         };
 
         boot.supportedFilesystems.zfs = true;
@@ -64,12 +56,6 @@ in
           enable = true;
           dataDir = "/srv/alpha";
           extraFlags = [ "--no-auth" ];
-        };
-
-        users.users.reader = {
-          isSystemUser = true;
-          group = "nogroup";
-          extraGroups = [ "restic" ];
         };
 
         virtualisation = {

@@ -40,13 +40,13 @@ def refused_by_cap():
 start_all()
 
 ops = {"kradalby.no/cap/ops": [{"metrics": True}]}
-web_grant = allow("client", BOTH, ["disk/web"])
+web_grant = allow("client", [*BOTH, "prune"], ["disk/web"])
 others = (grant("client", ops), allow("reader", ["read"], ["*/*"]))
 
 for tailnet in (alpha, beta):
     tailnet.wait_for_unit("headscale.service")
 set_policy(alpha, web_grant, *others)
-set_policy(beta, allow("client", BOTH, ["*/*"]), grant("client", ops))
+set_policy(beta, allow("client", [*BOTH, "prune"], ["*/*"]), grant("client", ops))
 
 # In the same order in both, so that both tailnets hand out the same addresses.
 join(alpha, web, "client")
@@ -55,8 +55,8 @@ disk, other = start_server(alpha, beta)
 join(alpha, reader, "reader")
 
 # A repository of somebody else, for the denials.
-local = "restic -r rest:http+unix:///run/tsrestic/local.sock:"
-server.succeed(f"{local}/alpha/disk/db/ init", f"{local}/alpha/disk/db/ backup /etc/hosts")
+local = "sudo -E -u restic restic --no-cache -r /srv"
+server.succeed(f"{local}/alpha/db init", f"{local}/alpha/db backup /etc/hosts")
 
 wait_for_status(web, disk, "/disk/web/config", 404)
 wait_for_status(reader, disk, "/disk/db/config", 200)
@@ -130,7 +130,7 @@ with subtest("second tailnet"):
     for machine, url in ((web, disk), (beta, other)):
         for found in (
             machine.succeed(f"{restic(url, 'web')} snapshots --json"),
-            server.succeed(f"{local}/{machine.name}/disk/web/ snapshots --json"),
+            server.succeed(f"{local}/{machine.name}/web snapshots --json"),
         ):
             if {s["hostname"] for s in json.loads(found)} != {machine.name}:
                 raise Exception(f"{machine.name} has snapshots of another tailnet: {found}")
@@ -143,6 +143,51 @@ with subtest("second tailnet"):
     for tailnet in ("alpha", "beta"):
         if f'tsrestic_node_up{{tailnet="{tailnet}"}} 1' not in metrics:
             raise Exception(f"{tailnet} is not up: {metrics}")
+
+with subtest("prune"):
+    for machine in (web, reader, beta):
+        machine.succeed("echo geheim >/tmp/password")
+    web.succeed("curl -fsSk https://127.0.0.1:15000/roots/0 >/tmp/roots.pem")
+    web.succeed("cat /tmp/roots.pem >/tmp/shared/roots.pem")
+    reader.succeed("cp /tmp/shared/roots.pem /tmp/roots.pem")
+
+    def prune(url, repo, roots="/tmp/roots.pem"):
+        env = f"SSL_CERT_FILE={roots}"
+        return f"{env} timeout 120 tsrestic prune --password-file /tmp/password {url}/disk/{repo} 2>&1"
+
+    # The first call makes the certificate, and backups work with it too.
+    web.wait_until_succeeds(f"curl -fsS --cacert /tmp/roots.pem {SECURE}/disk/web/config")
+
+    before = files()
+    for machine, url, repo, why in (
+        (web, SECURE, "db", "403 Forbidden: action on the repository"),
+        (reader, SECURE, "db", "403 Forbidden: action on the repository"),
+        (reader, SECURE, "web", "403 Forbidden: action on the repository"),
+        (web, disk, "web", "403 Forbidden: a prune needs https"),
+        # Here the control server gives no certificate. The backups above went on.
+        (beta, other, "web", "403 Forbidden: a prune needs https"),
+        (beta, other.replace("http", "https"), "web", "tls: "),
+    ):
+        out = machine.fail(prune(url, repo))
+        if why not in out:
+            raise Exception(f"{machine.name}, {url}, {repo}: {out}")
+    out = web.fail(prune(SECURE, "web", roots="/dev/null"))
+    if "unknown authority" not in out:
+        raise Exception(f"a server that nobody vouches for: {out}")
+    if runs() != 0:
+        raise Exception("something started")
+    unchanged(before)
+
+    r = restic(disk, "web")
+    web.succeed(f'{r} backup --time "$(date -d "-3 hours" "+%F %T")" /etc/hosts')
+    old = json.loads(web.succeed(f"{r} snapshots --json"))
+    out = web.succeed(prune(SECURE, "web"))
+    if not out.endswith("tsrestic: prune done\n") or runs() != 1:
+        raise Exception(f"another end: {out}")
+    left = json.loads(web.succeed(f"{r} snapshots --json"))
+    if len(left) != len(old) - 1:
+        raise Exception(f"{len(old)} snapshots before, {len(left)} after")
+    web.succeed(f"{r} check --read-data")
 
 with subtest("typo"):
     # Beside a good grant, because the bad one may be meant to restrict it.

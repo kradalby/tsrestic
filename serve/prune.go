@@ -1,0 +1,466 @@
+package serve
+
+import (
+	"bytes"
+	"context"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"golang.org/x/sync/semaphore"
+
+	"github.com/kradalby/tsrestic/config"
+	"github.com/kradalby/tsrestic/prune"
+)
+
+var (
+	// errNoUndo means that there is no way back from a bad prune.
+	errNoUndo = errors.New("no undo")
+	// errDates means that the time of a snapshot cannot be trusted, by which
+	// restic would choose what goes.
+	errDates = errors.New("snapshots with doubtful times")
+	// errClients means that clients did not stop in time.
+	errClients  = errors.New("clients still have locks")
+	errStopping = errors.New("the server stops")
+	errGone     = errors.New("the client is gone")
+	errTooLong  = errors.New("it takes too long")
+)
+
+const (
+	maxPassword = 4 << 10
+	undoAge     = 25 * time.Hour
+	// lockAge is more than the 30 minutes after which restic gives up a lock
+	// that it could not refresh.
+	lockAge = 35 * time.Minute
+	// dateGap leaves room for a long backup, whose time is that of its start.
+	dateGap = 48 * time.Hour
+	// retryLock is for a client that takes a lock just ahead of the hold. The
+	// server refuses its uploads, on which it gives up sooner than this.
+	retryLock = "--retry-lock=30m"
+	// interruptTime is what restic gets to remove its lock.
+	interruptTime = 30 * time.Second
+	// runTime ends a run that hangs, or nobody could add to the repository again.
+	runTime = 24 * time.Hour
+	// sayTime is for a client that is there, but does not read.
+	sayTime = time.Minute
+)
+
+var (
+	pollInterval = time.Minute
+	waitTime     = 2 * time.Hour
+)
+
+// pruner deletes the old backups of a repository. A client may have added
+// anything to it, so all of it is read first, and any doubt stops the run before
+// it deletes. The work is done by restic.
+type pruner struct {
+	*repository
+
+	target target
+	conf   *config.Prune
+	// password is in memory only, here and in restic.
+	password []byte
+	// slot is for one run at a time, because restic needs memory by the size of
+	// the repository.
+	slot *semaphore.Weighted
+	// out goes to the client.
+	out io.Writer
+	log *slog.Logger
+}
+
+// prune runs the prune that is configured for a repository, with the password
+// that the client sends. It answers with what the run says.
+func (n *node) prune(w *counted, r *http.Request, st *store, t target, caller string) error {
+	conf := n.conf.Stores[t.store].Prune[t.repo]
+
+	switch {
+	case n.conf.PruneHTTPS && r.TLS == nil:
+		return errPlain
+	case conf == nil:
+		return errNoPrune
+	}
+
+	repo, err := st.repository(t.repo, true)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errBackend, err)
+	}
+
+	bounded, cancel := context.WithTimeout(r.Context(), requestTime)
+	defer cancel()
+
+	if err := repo.exists(bounded); err != nil {
+		return err
+	}
+
+	wr := repo.writesTo(t.repo)
+	if !wr.pruning.TryLock() {
+		return errPruning
+	}
+	defer wr.pruning.Unlock()
+
+	// To the end, or the server would not see the client leave.
+	password, err := io.ReadAll(io.LimitReader(r.Body, maxPassword+1))
+	defer clear(password)
+
+	switch {
+	case err != nil:
+		return fmt.Errorf("%w: %w", errAborted, err)
+	case len(password) > maxPassword:
+		return errTooLarge
+	case len(bytes.TrimSpace(password)) == 0:
+		return errNoPassword
+	}
+
+	// A prune takes longer than any other request may.
+	conn := http.NewResponseController(w.ResponseWriter)
+	if err := conn.SetReadDeadline(time.Time{}); err != nil {
+		return fmt.Errorf("%w: clearing the deadline: %w", errBackend, err)
+	}
+
+	ctx, end := context.WithCancelCause(context.WithoutCancel(r.Context()))
+	defer end(nil)
+
+	go func() {
+		select {
+		case <-r.Context().Done():
+			end(errGone)
+		case <-n.stop:
+			end(errStopping)
+		}
+	}()
+
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+
+	out := &stream{w: w, conn: conn, gone: func() { end(errGone) }}
+	p := &pruner{
+		repository: repo, target: t, conf: conf, password: password, slot: n.pruneSlot, out: out,
+		log: n.log.With("repo", t.name()),
+	}
+
+	p.log.Info("prune asked for", "caller", caller)
+
+	last, success := prune.Done, 1.0
+
+	if err := p.run(ctx); err != nil {
+		p.log.Error("prune failed", "err", err)
+
+		last, success = fmt.Sprintf("%s\ntsrestic: prune failed", err), 0
+	} else {
+		p.log.Info("prune done")
+	}
+
+	n.metrics.pruned.WithLabelValues(n.name, t.store, t.repo).Set(success)
+	n.metrics.prunedAt.WithLabelValues(n.name, t.store, t.repo).SetToCurrentTime()
+	fmt.Fprintln(out, last)
+
+	return nil
+}
+
+// stream passes on what a run says. It reports no error, or restic would die of
+// it and leave its lock. The run ends by gone instead.
+type stream struct {
+	w      io.Writer
+	conn   *http.ResponseController
+	gone   func()
+	broken bool
+}
+
+func (s *stream) Write(p []byte) (int, error) {
+	if s.broken {
+		return len(p), nil
+	}
+
+	deadline := s.conn.SetWriteDeadline(time.Now().Add(sayTime))
+	_, err := s.w.Write(p)
+
+	if errors.Join(deadline, err, s.conn.Flush()) != nil {
+		s.broken = true
+		s.gone()
+	}
+
+	return len(p), nil
+}
+
+func (p *pruner) sayf(format string, args ...any) {
+	fmt.Fprintf(p.out, "tsrestic: "+format+"\n", args...)
+}
+
+// run verifies the repository and then deletes the snapshots that no rule keeps,
+// with their data. If it fails before it deletes, no snapshot and no data is
+// gone.
+func (p *pruner) run(ctx context.Context) error {
+	p.sayf("waiting for other prunes")
+
+	if err := p.slot.Acquire(ctx, 1); err != nil {
+		return context.Cause(ctx)
+	}
+	defer p.slot.Release(1)
+
+	ctx, cancel := context.WithTimeoutCause(ctx, runTime, errTooLong)
+	defer cancel()
+
+	if p.root == "" {
+		p.sayf("the only undo is the trash of the cloud")
+	} else if err := p.checkUndo(ctx); err != nil {
+		return err
+	}
+
+	// Before the hold, which would make a running backup fail.
+	if err := p.waitForClients(ctx); err != nil {
+		return err
+	}
+
+	// From here on no upload begins.
+	uploads := p.writesTo(p.name).uploads
+	if err := uploads.Acquire(ctx, everyUpload); err != nil {
+		return context.Cause(ctx)
+	}
+	defer uploads.Release(everyUpload)
+
+	p.log.Info("hold taken")
+	defer p.log.Info("hold ended")
+
+	// Closed ahead of the hold, so nothing is deleted once clients add again.
+	socket, closeSocket, err := p.listen(ctx)
+	if err != nil {
+		return err
+	}
+	defer closeSocket()
+
+	if err := p.checkDates(ctx, socket); err != nil {
+		return err
+	}
+
+	for _, args := range [][]string{
+		// The index may be a client's lie about where the data is.
+		{"repair", "index", "--read-all-packs", retryLock},
+		// Finds what that index lacks, too: it leaves out packs that it cannot
+		// read, without an error.
+		{"check", readData(p.conf.ReadParts, time.Now()), retryLock},
+		append([]string{"forget", retryLock}, p.conf.Keep...),
+		// Not forget --prune, which leaves the rest of a killed run if there is
+		// nothing to forget.
+		{"prune", retryLock},
+	} {
+		if err := p.restic(ctx, socket, p.out, args...); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// readData takes another part each week.
+func readData(parts int, now time.Time) string {
+	if parts <= 1 {
+		return "--read-data"
+	}
+
+	week := int(now.Unix() / (7 * 24 * 60 * 60))
+
+	return fmt.Sprintf("--read-data-subset=%d/%d", week%parts+1, parts)
+}
+
+// checkUndo returns an error unless there is a recent snapshot of the dataset
+// that has the repository.
+func (p *pruner) checkUndo(ctx context.Context) error {
+	dataset, err := p.zfs(ctx, "list", "-H", "-o", "name", filepath.Join(p.root, p.name))
+	if err != nil {
+		return err
+	}
+
+	times, err := p.zfs(ctx, "list", "-Hp", "-t", "snapshot", "-d", "1", "-o", "creation", "-S", "creation", dataset)
+	if err != nil {
+		return err
+	}
+
+	if times == "" {
+		return fmt.Errorf("%w: %s has no snapshot", errNoUndo, dataset)
+	}
+
+	newest, _, _ := strings.Cut(times, "\n")
+
+	seconds, err := strconv.ParseInt(newest, 10, 64)
+	if err != nil {
+		return fmt.Errorf("%w: time of the newest snapshot: %w", errNoUndo, err)
+	}
+
+	if age := time.Since(time.Unix(seconds, 0)); age < 0 || age > undoAge {
+		return fmt.Errorf("%w: the newest snapshot of %s is %s old", errNoUndo, dataset, age.Round(time.Minute))
+	}
+
+	return nil
+}
+
+func (p *pruner) zfs(ctx context.Context, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "zfs", args...)
+	cmd.Stderr = p.out
+
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("%w: zfs %s: %w", errNoUndo, strings.Join(args, " "), err)
+	}
+
+	return strings.TrimSpace(string(out)), nil
+}
+
+// arrivals returns when the server got each object of a type.
+func (p *pruner) arrivals(ctx context.Context, typ string) (map[string]time.Time, error) {
+	if err := p.checkMounted(); err != nil {
+		return nil, err
+	}
+
+	times := map[string]time.Time{}
+
+	if err := p.storage.Each(ctx, typ, func(name string, _ int64, at time.Time) error {
+		times[name] = at
+
+		return nil
+	}); err != nil {
+		return nil, fmt.Errorf("reading arrivals of %s: %w", typ, err)
+	}
+
+	return times, nil
+}
+
+// waitForClients returns when there is no lock, and removes those that nobody
+// refreshes. restic unlock would go by hostname and PID, which another machine
+// may have too.
+func (p *pruner) waitForClients(ctx context.Context) error {
+	ctx, cancel := context.WithTimeoutCause(ctx, waitTime, errClients)
+	defer cancel()
+
+	for {
+		locks, err := p.arrivals(ctx, typLocks)
+		if err != nil {
+			return err
+		}
+
+		live := 0
+
+		for lock, at := range locks {
+			if time.Since(at) <= lockAge {
+				live++
+
+				continue
+			}
+
+			p.sayf("removing the dead lock %s of %s", lock, at.Format(time.RFC3339))
+
+			if err := p.removeLock(ctx, lock); err != nil {
+				return err
+			}
+		}
+
+		if live == 0 {
+			return nil
+		}
+
+		p.sayf("waiting for clients: %d locks", live)
+
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("waiting for clients: %w", context.Cause(ctx))
+		case <-time.After(pollInterval):
+		}
+	}
+}
+
+func (p *pruner) removeLock(ctx context.Context, lock string) error {
+	t, ok := parse("/" + p.target.name() + "/" + typLocks + "/" + lock)
+	if !ok {
+		return fmt.Errorf("lock %q: %w", lock, errPath)
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, requestTime)
+	defer cancel()
+
+	return p.remove(ctx, t)
+}
+
+// checkDates compares the time that each snapshot claims with that of its
+// arrival, which no client chooses.
+func (p *pruner) checkDates(ctx context.Context, socket string) error {
+	var out bytes.Buffer
+	if err := p.restic(ctx, socket, &out, "snapshots", "--json", "--no-lock"); err != nil {
+		return err
+	}
+
+	var snapshots []struct {
+		ID   string    `json:"id"`
+		Time time.Time `json:"time"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &snapshots); err != nil {
+		return fmt.Errorf("reading snapshots: %w", err)
+	}
+
+	arrivals, err := p.arrivals(ctx, "snapshots")
+	if err != nil {
+		return err
+	}
+
+	doubts := []error{}
+
+	for _, s := range snapshots {
+		at, ok := arrivals[s.ID]
+		delete(arrivals, s.ID)
+
+		if !ok {
+			doubts = append(doubts, fmt.Errorf("%s: the server does not have it", s.ID))
+		} else if at.Sub(s.Time).Abs() > dateGap {
+			doubts = append(doubts, fmt.Errorf("%s: says %s, arrived %s", s.ID, s.Time.Format(time.RFC3339), at.Format(time.RFC3339)))
+		}
+	}
+
+	for name := range arrivals {
+		doubts = append(doubts, fmt.Errorf("%s: restic does not know it", name))
+	}
+
+	if len(doubts) > 0 {
+		return fmt.Errorf("%w:\n%w", errDates, errors.Join(doubts...))
+	}
+
+	return nil
+}
+
+func (p *pruner) restic(ctx context.Context, socket string, stdout io.Writer, args ...string) error {
+	p.sayf("restic %s", strings.Join(args, " "))
+
+	cmd := exec.CommandContext(ctx, "restic", args...)
+	cmd.Env = append(
+		os.Environ(),
+		"RESTIC_REPOSITORY=rest:http+unix://"+socket+":/"+p.target.name()+"/",
+		// A pipe. Arguments and environment can be read in /proc, and a file is
+		// what this server must not have.
+		"RESTIC_PASSWORD_FILE=/dev/stdin",
+	)
+	cmd.Stdin = bytes.NewReader(p.password)
+	cmd.Stdout, cmd.Stderr = stdout, p.out
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// Not a kill at once, or its lock would stay and keep every client out.
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGINT) }
+	cmd.WaitDelay = interruptTime
+
+	err := cmd.Run()
+	// restic calls it a success when it may not delete a pack.
+	if cause := context.Cause(ctx); cause != nil {
+		err = cause
+	}
+
+	if err != nil {
+		return fmt.Errorf("restic %s: %w", args[0], err)
+	}
+
+	return nil
+}

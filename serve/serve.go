@@ -1,11 +1,12 @@
 // Package serve is the append-only restic server: it lets a caller add to the
-// repositories of its grants, and delete nothing but locks. Only a prune on the
-// same machine may delete more, through a socket and while no caller adds.
+// repositories of its grants, and delete nothing but locks. A caller may also ask
+// for a prune, whose rules only the configuration has. That runs restic here, on
+// a socket of its own and while no caller adds.
 package serve
 
 import (
-	"cmp"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -14,11 +15,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
 	"tailscale.com/tsnet"
 
 	"github.com/kradalby/tsrestic/config"
@@ -34,18 +35,24 @@ type Server struct {
 	limits  limits
 	metrics *metrics
 	gather  prometheus.Gatherer
-	log     *slog.Logger
+	// pruneSlot is taken by the prune that runs.
+	pruneSlot *semaphore.Weighted
+	// stop is closed when the server stops, which ends a prune.
+	stop chan struct{}
+	log  *slog.Logger
 }
 
 // New opens every store. It listens to nothing yet.
 func New(conf *config.Config, reg *prometheus.Registry, log *slog.Logger) (*Server, error) {
 	s := &Server{
-		conf:    conf,
-		stores:  map[string]map[string]*store{},
-		limits:  limits{clients: map[client]int{}},
-		metrics: newMetrics(reg),
-		gather:  reg,
-		log:     log,
+		conf:      conf,
+		stores:    map[string]map[string]*store{},
+		limits:    limits{clients: map[client]int{}},
+		metrics:   newMetrics(reg),
+		gather:    reg,
+		pruneSlot: semaphore.NewWeighted(1),
+		stop:      make(chan struct{}),
+		log:       log,
 	}
 
 	for name, t := range conf.Tailnets {
@@ -71,16 +78,10 @@ func (s *Server) Run(ctx context.Context) error {
 	g, ctx := errgroup.WithContext(ctx)
 	handlers := map[net.Listener]http.Handler{}
 
+	defer context.AfterFunc(ctx, func() { close(s.stop) })()
+
 	// Nobody is served before everything is there, so nothing is cut off if
 	// something is not.
-	local, err := s.listenLocal(ctx)
-	if err != nil {
-		return err
-	}
-	defer local.Close()
-
-	handlers[local] = s.Local(ctx.Done())
-
 	for name, t := range s.conf.Tailnets {
 		srv, err := s.tsnet(name, t)
 		if err != nil {
@@ -104,6 +105,19 @@ func (s *Server) Run(ctx context.Context) error {
 		}
 
 		handlers[s.limit(ln, name, client)] = h
+
+		if t.PruneHTTPS {
+			ln, err := srv.Listen("tcp", ":443")
+			if err != nil {
+				return fmt.Errorf("tailnet %s: listening: %w", name, err)
+			}
+
+			// Not ListenTLS, which waits for the tailnet and fails without a
+			// certificate. Backups must go on then, and only a prune is lost.
+			handlers[tls.NewListener(s.limit(ln, name, client), &tls.Config{
+				GetCertificate: client.GetCertificate, MinVersion: tls.VersionTLS13,
+			})] = h
+		}
 	}
 
 	for ln, h := range handlers {
@@ -149,65 +163,6 @@ func (s *Server) tsnet(name string, t *config.Tailnet) (*tsnet.Server, error) {
 		UserLogf:   func(format string, args ...any) { log.Info(fmt.Sprintf(format, args...)) },
 		Logf:       func(format string, args ...any) { log.Debug(fmt.Sprintf(format, args...)) },
 	}, nil
-}
-
-// listenLocal opens the local socket to the user and the group of the service.
-func (s *Server) listenLocal(ctx context.Context) (net.Listener, error) {
-	path := s.conf.LocalSocket
-	if err := removeStale(ctx, path); err != nil {
-		return nil, err
-	}
-
-	ln, err := new(net.ListenConfig).Listen(ctx, "unix", path)
-	if err != nil {
-		return nil, fmt.Errorf("opening local socket: %w", err)
-	}
-
-	if err := os.Chmod(path, 0o660); err != nil {
-		ln.Close()
-
-		return nil, fmt.Errorf("guarding local socket: %w", err)
-	}
-
-	return ln, nil
-}
-
-var (
-	errNotStale = errors.New("not a stale socket")
-	errInUse    = errors.New("somebody listens")
-)
-
-// removeStale removes what a killed server left, and nothing else: the path is
-// only configuration, and this user owns repositories.
-func removeStale(ctx context.Context, path string) error {
-	st, err := os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-
-	if err != nil {
-		return fmt.Errorf("local socket: %w", err)
-	}
-
-	if st.Mode().Type() != os.ModeSocket {
-		return fmt.Errorf("%s: %w", path, errNotStale)
-	}
-
-	conn, err := new(net.Dialer).DialContext(ctx, "unix", path)
-	if err == nil {
-		conn.Close()
-	}
-
-	// Any other failure does not say that nobody listens.
-	if !errors.Is(err, syscall.ECONNREFUSED) {
-		return fmt.Errorf("%s: %w: %w", path, errNotStale, cmp.Or(err, errInUse))
-	}
-
-	if err := os.Remove(path); err != nil {
-		return fmt.Errorf("local socket: %w", err)
-	}
-
-	return nil
 }
 
 func (s *Server) start(ctx context.Context, g *errgroup.Group, ln net.Listener, h http.Handler) {

@@ -4,7 +4,7 @@ start_all()
 alpha.wait_for_unit("headscale.service")
 set_policy(
     alpha,
-    allow("client", ["read", "append"], ["disk/main", "disk/missing", "disk/pruned", "gone/*"]),
+    allow("client", ["read", "append", "prune"], ["disk/main", "disk/missing", "disk/pruned", "gone/*"]),
     grant("client", {"kradalby.no/cap/ops": [{"metrics": True}]}),
 )
 join(alpha, alpha, "client")
@@ -137,49 +137,11 @@ with subtest("a dropped response"):
         raise Exception(f"no retry: {out}")
     alpha.succeed(f"{r} check --read-data")
 
-with subtest("local.sock"):
-    local = "/run/tsrestic/local.sock"
-    as_reader = "sudo -u reader -E restic --no-cache"
-    url = f"rest:http+unix://{local}:/alpha/disk/main/"
-    server.succeed(f"{as_reader} -r {url} snapshots")
-    before = files()
-    out = server.fail(f"{as_reader} -r {url} forget latest 2>&1")
-    if "403 Forbidden" not in out:
-        raise Exception(f"unclear error: {out}")
-    if files() != before:
-        raise Exception("forget without a hold changed something")
-    curl = f"curl -fsS --unix-socket {local} http://x/alpha/disk/main/config"
-    server.succeed(f"sudo -u reader {curl}")
-    out = server.fail(f"sudo -u nobody {curl} 2>&1")
-    if "Permission denied" not in out and "Could not connect" not in out and "Failed to connect" not in out:
-        raise Exception(f"not refused by its mode: {out}")
-
-with subtest("a hold on local.sock"):
-    new = name("during a hold")
-    upload = ("POST", f"/disk/main/data/{new}", "during a hold")
-    server.succeed(
-        "systemd-run --unit hold --uid reader curl -fsSN -X POST"
-        f" --unix-socket {local} http://x/-/hold/alpha/disk/main"
-    )
-    server.wait_until_succeeds("journalctl -u tsrestic | grep 'hold taken'")
-    if (code := request(alpha, disk, *upload)) != 503:
-        raise Exception(f"an upload during a hold answered {code}")
-    server.succeed(f"{as_reader} -r {url} forget latest")
-
-    server.succeed("systemctl kill -s KILL hold")
-    server.wait_until_succeeds("journalctl -u tsrestic | grep 'hold ended'")
-    server.fail(f"{as_reader} -r {url} forget latest")
-    if (code := request(alpha, disk, *upload)) != 200:
-        raise Exception(f"an upload after a hold answered {code}")
-
 with subtest("one client cannot take every connection"):
-    rejects = 'tsrestic_rejects_total{reason="client_connections",tailnet="alpha"}'
-
     def refused():
         """How often, asked where no limit applies."""
-        metrics = server.succeed(f"curl -fsS --unix-socket {local} http://x/metrics")
-        (line,) = [m for m in metrics.splitlines() if m.startswith(rejects)]
-        return float(line.removeprefix(rejects))
+        why = "too many connections from one client"
+        return int(server.succeed(f"journalctl -u tsrestic | grep -c '{why}' || true"))
 
     # Fits in the buffer of the server, but not in that of the client.
     sha = alpha.succeed("head -c 900K /dev/urandom >/tmp/hog; sha256sum /tmp/hog").split()[0]
@@ -268,19 +230,17 @@ with subtest("the old server reads the same files"):
     server.succeed("restic -r rest:http://localhost:8000/main/ backup /etc/hosts")
     alpha.succeed(f"{main} check --read-data")
 
-unit = "tsrestic-prune-web"
 pruned = "/srv/alpha/pruned"
-unfinished = f"/var/lib/{unit}/unfinished"
+SECRET = "nur-der-client"
+r = f"RESTIC_PASSWORD={SECRET} restic -r rest:{disk}/disk/pruned/"
+prune = f"tsrestic prune --password-file /root/password {disk}/disk"
 
 
-def result(name="web"):
-    """The metrics of the last prune, without the time."""
-    out = server.succeed(f"cat /var/lib/textfile/tsrestic-prune-{name}.prom")
-    return [line for line in out.splitlines() if line.startswith("tsrestic_prune_success")]
-
-
-def success(value, store="disk", repo="pruned"):
-    return [f'tsrestic_prune_success{{tailnet="alpha",store="{store}",repo="{repo}"}} {value}']
+def success():
+    """The value of the metric for the last prune."""
+    metric = 'tsrestic_prune_success{repo="pruned",store="disk",tailnet="alpha"} '
+    metrics = alpha.succeed(f"curl -fsS {disk}/metrics").splitlines()
+    return [int(m.removeprefix(metric)) for m in metrics if m.startswith(metric)]
 
 
 def snapshots():
@@ -296,90 +256,88 @@ def age_locks():
     server.succeed(f"touch -d '-36 min' {pruned}/locks/*")
 
 
-with subtest("a prune that fails starts once more, and no third time"):
-    r = f"restic -r rest:{disk}/disk/pruned/"
+def start_prune(unit):
+    """As a timer of the client would, up to where the server waits for a lock."""
+    client_lock()
+    path = "--setenv=PATH=/run/current-system/sw/bin"
+    alpha.succeed(f"systemd-run --unit {unit} {path} {prune}/pruned")
+    alpha.wait_until_succeeds(f"journalctl -u {unit} | grep 'waiting for clients'")
+
+
+with subtest("a prune that is refused, or has no undo"):
+    alpha.succeed(f"install -m 0400 /dev/null /root/password; echo {SECRET} >/root/password")
     alpha.succeed(f"{r} init")
     for hours in (26, 25, 0):
         time = f"$(date -d '-{hours} hours' '+%F %T')"
         alpha.succeed(f'echo {hours} >>/data/more; {r} backup --time "{time}" /data')
-    server.succeed("install -m 0400 /dev/null /root/pruned.password")
-    server.succeed("echo geheim >/root/pruned.password")
-    server.succeed(f"systemctl is-active {unit}.timer")
 
     before = files()
-    for u, why in ((unit, "tsrestic: no undo: tank/alpha has no snapshot"), ("tsrestic-prune-gone", "tsrestic: no undo")):
-        server.succeed(f"systemctl start --no-block {u}")
-        server.wait_until_succeeds(f"systemctl show -P Result {u} | grep -x start-limit-hit")
-        server.succeed(f"systemctl is-failed {u}")
-        runs = int(server.succeed(f"journalctl -o cat -u {u} | grep -c '{why}'"))
-        if runs != 2:
-            raise Exception(f"{u} ran {runs} times")
-        # Not even by its timer.
-        server.fail(f"systemctl start {u}")
-    if result() + result("gone") != success(0) + success(0, "gone", "any"):
-        raise Exception(f"after failures: {result()} {result('gone')}")
-    if files() != before:
-        raise Exception("a prune without an undo changed something")
+    for repo, why in (
+        ("disk/main", "403 Forbidden: the server has no prune rules"),
+        ("disk/missing", "403 Forbidden: the server has no prune rules"),
+        ("disk/other", "403 Forbidden: action on the repository"),
+        ("gone/any", "503 Service Unavailable"),
+    ):
+        out = alpha.fail(f"{prune.removesuffix('/disk')}/{repo} 2>&1")
+        if why not in out:
+            raise Exception(f"{repo}: {out}")
+    if success() or runs():
+        raise Exception("something started")
 
-with subtest("a prune sees one repository, and nobody else its password"):
-    server.succeed("zfs snapshot tank/alpha@undo", f"systemctl reset-failed {unit}")
-    client_lock()
-    server.succeed(f"systemctl start --no-block {unit}")
-    server.wait_until_succeeds(f"journalctl -u {unit} | grep 'waiting for clients'")
-    server.succeed(f"test -e {unfinished}")
+    out = alpha.fail(f"{prune}/pruned 2>&1")
+    if "no undo: tank/alpha has no snapshot" not in out:
+        raise Exception(f"unclear error: {out}")
+    if success() != [0] or files() != before:
+        raise Exception("a prune without an undo went on")
 
-    password = f"/run/credentials/{unit}.service/password"
-    server.succeed(f"grep -x geheim {password}")
-    server.fail(f"sudo -u restic cat {password}")
-    pid = server.succeed(f"systemctl show -P MainPID {unit}").strip()
-    if (seen := server.succeed(f"nsenter -t {pid} -m ls -A /srv/alpha").split()) != ["pruned"]:
-        raise Exception(f"it sees {seen}")
-    server.succeed(f"nsenter -t {pid} -n ip -o link | grep -c . | grep -x 1")
-    serve = server.succeed("systemctl cat tsrestic; ls /run/credentials/tsrestic.service")
-    if "password" in serve.lower():
-        raise Exception(f"the server has a password: {serve}")
+with subtest("the password of a prune is nowhere on the server"):
+    server.succeed("zfs snapshot tank/alpha@undo")
+    start_prune("leaves")
+    find = f"grep -rqsF -D skip {SECRET}"
+    server.fail(f"{find} /run /var /srv /tmp /etc")
+    server.fail(f"journalctl | grep {SECRET}")
 
-with subtest("a prune that is killed leaves a lock, which its next run removes"):
+    out = alpha.fail(f"{prune}/pruned 2>&1")
+    if "409 Conflict" not in out:
+        raise Exception(f"a second prune: {out}")
+
+with subtest("a client that leaves ends its prune"):
+    alpha.succeed("systemctl stop leaves")
+    server.wait_until_succeeds("journalctl -u tsrestic | grep 'prune failed.*the client is gone'")
+    if snapshots() != 3:
+        raise Exception("it went on")
+
+with subtest("a server that is killed leaves a lock, which the next prune removes"):
+    start_prune("killed")
     # The kill must hit restic at work, whose lock is a file with content.
     age_locks()
     # wait_until_succeeds looks once a second, and the whole run takes a few.
+    # The brackets keep grep from finding itself.
     server.succeed(
         f"until find {pruned}/locks -type f -size +0 -not -name '*.*' | grep .; do sleep 0.02; done;"
-        f" systemctl kill -s KILL {unit}",
+        " pgrep -x restic;"
+        f" if grep -qas '{SECRET[:-1]}[{SECRET[-1]}]' /proc/[0-9]*/cmdline /proc/[0-9]*/environ;"
+        " then exit 1; fi;"
+        " systemctl kill -s KILL tsrestic",
         timeout=120,
     )
-    server.wait_until_succeeds(f"systemctl show -P NRestarts {unit} | grep -x 1")
-    if result() != success(0):
-        raise Exception(f"after a kill: {result()}")
+    alpha.wait_until_succeeds("systemctl show -P Result killed | grep -x exit-code")
     server.succeed(f"test -n \"$(ls {pruned}/locks)\"")
     if snapshots() != 3:
         raise Exception("killed too late to prove a thing")
-    age_locks()
-    server.wait_until_succeeds(f"systemctl show -P ActiveState {unit} | grep -x inactive", timeout=180)
-    if result() != success(1) or snapshots() != 1:
-        raise Exception(f"after the next run: {result()}, {snapshots()} snapshots")
-    server.fail(f"ls {pruned}/locks | grep .", f"test -e {unfinished}")
-    alpha.succeed(f"{r} check --read-data", f"{r} backup /data")
 
-with subtest("a power loss during a prune"):
-    client_lock()
-    server.succeed(f"systemctl reset-failed {unit}; systemctl start --no-block {unit}")
-    server.wait_until_succeeds(f"test -e {unfinished}")
-    server.succeed("zpool sync", "sync")
-    server.crash()
-    server.start()
-    server.wait_for_unit("multi-user.target")
-    server.succeed("zpool import tank", "systemctl start tsrestic")
-    server.succeed(f"systemctl is-active {unit}-resume.timer")
-    server.fail(f"systemctl is-active {unit}")
-    server.wait_until_succeeds(f"systemctl show -P ActiveState {unit} | grep -x activating", timeout=300)
-    server.wait_until_succeeds(f"journalctl -b -u {unit} | grep 'waiting for clients'")
-    # Else it would start after each boot, if it is what brings the machine down.
-    server.fail(f"test -e {unfinished}")
+    wait_for_status(alpha, disk, "/disk/pruned/config", 200)
+    if success():
+        raise Exception("a restart keeps the metric now: say so in the README")
     age_locks()
-    server.wait_until_succeeds(f"systemctl show -P ActiveState {unit} | grep -x inactive", timeout=180)
-    if result() != success(1):
-        raise Exception(f"after a power loss: {result()}")
+    out = alpha.succeed(f"{prune}/pruned 2>&1", timeout=300)
+    if not out.endswith("tsrestic: prune done\n"):
+        raise Exception(f"another end: {out}")
+    if success() != [1] or snapshots() != 1:
+        raise Exception(f"after the next run: {success()}, {snapshots()} snapshots")
+    server.fail(f"ls {pruned}/locks | grep .", "ls /run/tsrestic | grep .", "pgrep -x restic")
+    alpha.succeed(f"{r} check --read-data", f"{r} backup /data")
+    server.fail(f"{find} /run /var /srv /tmp /etc", f"journalctl | grep {SECRET}")
 
 with subtest("nothing panicked"):
     server.fail("journalctl -u tsrestic | grep panic")

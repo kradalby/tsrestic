@@ -45,7 +45,7 @@ func TestListIsNotHeld(t *testing.T) {
 
 	for _, typ := range []string{"data", "index", "locks"} {
 		w := &widest{ResponseRecorder: httptest.NewRecorder()}
-		require.NoError(t, list(t.Context(), w, mine.storage, typ, false))
+		require.NoError(t, list(t.Context(), w, mine.storage, typ))
 		require.Less(t, w.bytes, 1<<10)
 
 		var blobs []struct {

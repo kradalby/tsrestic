@@ -9,4 +9,4 @@ trap 'rm -rf "$src/internal/repository/zz_forge_test.go" "$bin"' EXIT
 cp "$here/forged_index_test.go" "$src/internal/repository/zz_forge_test.go"
 (cd "$src" && go test -c -tags forge -o "$bin/forge" ./internal/repository)
 cd "$here/.."
-FORGE_BIN=$bin/forge go test -v -count "$runs" -timeout 1h -run '^TestForgedIndex$' ./prune
+FORGE_BIN=$bin/forge go test -v -count "$runs" -timeout 1h -run '^TestForgedIndex$' ./serve

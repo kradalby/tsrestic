@@ -58,6 +58,10 @@ in
         The configuration. A grant names a repository `<store>/<repo>`, and it is
         served as `http://<hostname>/<store>/<repo>/`.
 
+        `prune_https` of a tailnet is on by default: a client may then ask for a
+        prune over https only. Turn it off where the control server gives no
+        certificates.
+
         A store on disk needs an empty file `.tsrestic` in its directory, which
         belongs to user restic. Make both by hand once the disk is mounted, and
         never with tmpfiles: the file is how the service tells the disk from an
@@ -122,12 +126,14 @@ in
       # Uploads for a cloud wait there, and /tmp may be in memory.
       environment.TMPDIR = "/var/cache/tsrestic";
       # Below MemoryMax, so that Go collects before the kernel kills. Files that are
-      # not on the disk yet count there too, and Go does not see them.
+      # not on the disk yet count there too, and Go does not see them. The restic of
+      # a prune gets the same: it may go over, and then collects more often.
       environment.GOMEMLIMIT = lib.mkDefault "800MiB";
 
       serviceConfig = {
-        # Room for the connections that serve/limit.go allows.
-        MemoryMax = lib.mkDefault "1G";
+        # 1G is for the connections that serve/limit.go allows. The rest is for the
+        # restic of a prune, which needs more the more blobs a repository has.
+        MemoryMax = lib.mkDefault "3G";
         ExecStart = utils.escapeSystemdExecArgs [
           (lib.getExe cfg.package)
           "serve"
@@ -143,12 +149,20 @@ in
         StateDirectoryMode = "0700";
         CacheDirectory = "tsrestic";
         CacheDirectoryMode = "0700";
+        # Has the socket of a prune, which opens a repository without a grant.
         RuntimeDirectory = "tsrestic";
+        RuntimeDirectoryMode = "0700";
         UMask = "0077";
         Restart = "always";
         RestartSec = 5;
+        # A restic that grew too big must not take the server down.
+        OOMPolicy = "continue";
+        # The password of a prune is in memory, and must not reach a disk.
+        LimitCORE = 0;
+        MemorySwapMax = 0;
         KillMode = "mixed";
-        # The server gives running requests a minute.
+        # The server gives running requests a minute, and restic half of one to
+        # remove its lock.
         TimeoutStopSec = 90;
 
         # "-", because one missing store must not stop the others.

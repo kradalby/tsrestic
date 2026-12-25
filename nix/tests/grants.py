@@ -164,19 +164,22 @@ with subtest("prune"):
         (reader, SECURE, "db", "403 Forbidden: action on the repository"),
         (reader, SECURE, "web", "403 Forbidden: action on the repository"),
         (web, disk, "web", "403 Forbidden: a prune needs https"),
-        # Here the control server gives no certificate. The backups above went on.
+        # Here the control server gives no certificate.
         (beta, other, "web", "403 Forbidden: a prune needs https"),
-        (beta, other.replace("http", "https"), "web", "tls: "),
+        (beta, "https://restic.tailnet", "web", "tls: "),
     ):
         out = machine.fail(prune(url, repo))
         if why not in out:
             raise Exception(f"{machine.name}, {url}, {repo}: {out}")
+    why = "TLS handshake error.*does not support getting TLS certs"
+    server.succeed(f"journalctl -u tsrestic | grep '{why}'")
     out = web.fail(prune(SECURE, "web", roots="/dev/null"))
     if "unknown authority" not in out:
         raise Exception(f"a server that nobody vouches for: {out}")
     if runs() != 0:
         raise Exception("something started")
     unchanged(before)
+    beta.succeed(f"{restic(other, 'web')} backup /etc/hosts")
 
     r = restic(disk, "web")
     old_backup(web, r, "/etc/hosts", 8, "/srv/alpha/web")

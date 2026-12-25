@@ -148,7 +148,7 @@ func TestNoRepository(t *testing.T) {
 	})
 }
 
-// TestWritesTo: two spellings of one repository share their claims, and two
+// TestWritesTo: two requests for one repository share their claims, and two
 // repositories do not.
 func TestWritesTo(t *testing.T) {
 	eachBackend(t, func(t *testing.T, backend string) {
@@ -158,6 +158,5 @@ func TestWritesTo(t *testing.T) {
 		require.Same(t, a, s.store.writesTo("a"))
 		require.NotSame(t, a, s.store.writesTo("b"))
 		require.NotSame(t, a, s.stores["n"]["side"].writesTo("a"))
-		require.Equal(t, backend == "rclone", a == s.store.writesTo("A"))
 	})
 }

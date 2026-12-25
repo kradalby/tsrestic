@@ -146,17 +146,17 @@ func stores(t *testing.T, tailnets ...[]string) string {
 }
 
 func TestValidName(t *testing.T) {
-	for _, name := range []string{"a", "A.b_c-9", "main", "data2", "configs", strings.Repeat("a", 128)} {
+	for _, name := range []string{"a", "a.b_c-9", "main", "data2", "configs", strings.Repeat("a", 128)} {
 		require.True(t, ValidName(name), name)
 	}
 
 	for _, name := range append(reserved,
-		"", ".", "..", ".hidden", "-a", "a/b", "../a", "a b", "a\n", "æ", "a%2fb", `a\b`, strings.Repeat("a", 129),
+		"", "A", "aB", ".", "..", ".hidden", "-a", "a/b", "../a", "a b", "a\n", "æ", "a%2fb", `a\b`, strings.Repeat("a", 129),
 	) {
 		require.False(t, ValidName(name), name)
 	}
 
-	for _, name := range []string{"data", "a/b", "..", ""} {
+	for _, name := range []string{"data", "a/b", "..", "", "S"} {
 		_, err := load(t, stores(t, []string{name + " /nowhere/x"}))
 		require.ErrorIs(t, err, ErrInvalid, name)
 	}
@@ -292,6 +292,7 @@ func TestRefused(t *testing.T) {
 		"prune, null":         {disk, `"/nowhere/a"`, `"/nowhere/a", "prune": {"web": null}`},
 		"prune, bad rule":     {disk, `"/nowhere/a"`, `"/nowhere/a", "prune": {"web": {"keep": ["--keep-last=1"]}}`},
 		"prune, bad name":     {disk, `"/nowhere/a"`, `"/nowhere/a", "prune": {"..": {"keep": ["--keep-within=7d"]}}`},
+		"prune, upper case":   {disk, `"/nowhere/a"`, `"/nowhere/a", "prune": {"Web": {"keep": ["--keep-within=7d"]}}`},
 		"prune, unknown key":  {disk, `"/nowhere/a"`, `"/nowhere/a", "prune": {"web": {"keep": ["--keep-within=7d"], "password_file": "/x"}}`},
 		"prune, only a count": {disk, `"/nowhere/a"`, `"/nowhere/a", "prune": {"web": {"keep": ["--keep-daily=7"]}}`},
 		"prune, a part":       {disk, `"/nowhere/a"`, `"/nowhere/a", "prune": {"web": {"keep": ["--keep-within=7d"], "read_parts": 1}}`},

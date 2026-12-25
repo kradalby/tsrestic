@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 
 	"golang.org/x/sync/semaphore"
@@ -111,11 +110,6 @@ func (s *store) repository(name string, local bool) (*repository, error) {
 // writesTo returns the uploads to a repository. Only a write may call it, or
 // whoever can read could fill the memory with names.
 func (s *store) writesTo(repo string) *writes {
-	if s.root == "" {
-		// Jotta ignores case, so these are one repository.
-		repo = strings.ToLower(repo)
-	}
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
 

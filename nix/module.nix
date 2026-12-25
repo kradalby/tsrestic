@@ -15,6 +15,29 @@ let
     lib.attrValues tailnets
   );
 
+  # As config.ValidName, or the service would not start.
+  validName =
+    name:
+    builtins.match "[a-z0-9][a-z0-9._-]{0,127}" name != null
+    && !lib.elem name [
+      "config"
+      "data"
+      "index"
+      "keys"
+      "locks"
+      "snapshots"
+      "metrics"
+      "debug"
+    ];
+  names =
+    lib.attrNames tailnets
+    ++ lib.concatMap (
+      t:
+      lib.concatLists (
+        lib.mapAttrsToList (store: s: [ store ] ++ lib.attrNames (s.prune or { })) (t.stores or { })
+      )
+    ) (lib.attrValues tailnets);
+
   credentials = "/run/credentials/tsrestic.service";
   settings = lib.recursiveUpdate cfg.settings {
     login_token_files = lib.mapAttrs (
@@ -101,6 +124,12 @@ in
       {
         assertion = lib.all (tailnet: tailnets ? ${tailnet}) (lib.attrNames cfg.authKeyFiles);
         message = "services.tsrestic.authKeyFiles names a tailnet that settings.tailnets does not have.";
+      }
+      {
+        assertion = lib.all validName names;
+        message = "services.tsrestic has a tailnet, store or repository whose name is not lower case, or reserved: ${
+          toString (lib.filter (name: !validName name) names)
+        }";
       }
     ];
 

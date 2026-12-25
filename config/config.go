@@ -138,7 +138,9 @@ func Load(path string) (*Config, error) {
 }
 
 var (
-	nameRE     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+	// nameRE has no upper case. Jotta and some disks ignore it, and one repository
+	// must not have two names, each with a hold and rules of its own.
+	nameRE     = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,127}$`)
 	hostnameRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 	folderRE   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*$`)
 	sectionRE  = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)

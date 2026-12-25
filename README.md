@@ -41,6 +41,7 @@ Grants in the tailnet policy decide everything. The server has no list of reposi
 - `prune` alone still shows a client the host names, paths and times of the snapshots, in what
   the prune prints.
 - A backup needs `read` and `append`. A client with only `read` needs `--no-lock`.
+- Names have no upper case, because Jotta and some disks ignore it: `disk/Web` gets a 400.
 - Grants add up, but one with a mistake in it denies its clients everything.
 
 ```sh
@@ -210,7 +211,6 @@ A person must remove these from the storage itself:
   fails and the server goes on.
 - `restic` runs with the rights of the server, on data that clients made. Its socket opens one
   repository, but a bug in `restic` could give a client all of them.
-- Jotta ignores case: `jotta/web` and `jotta/Web` are one repository, but two in a grant.
 - Never run the old rest-server on the same files once something prunes. It knows no hold.
 - During a prune, root on the server can read the password from the memory of `tsrestic` or
   `restic`. The module keeps it out of swap and core dumps. Go does not wipe every copy, so

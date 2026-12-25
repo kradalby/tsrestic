@@ -20,7 +20,7 @@ func TestParse(t *testing.T) {
 		"/s/r/snapshots/" + x:    {"s", "r", "snapshots", x},
 		"/s/r/?create=true":      {"s", "r", "create", ""},
 		"/s/r/?prune=true":       {"s", "r", "prune", ""},
-		"/S.1/" + strings.Repeat("r", 128) + "/config": {"S.1", strings.Repeat("r", 128), "config", ""},
+		"/s.1/" + strings.Repeat("r", 128) + "/config": {"s.1", strings.Repeat("r", 128), "config", ""},
 	} {
 		got, ok := parse(uri)
 		require.True(t, ok, uri)
@@ -59,7 +59,7 @@ func hostilePaths(repo, typ, id string) []string {
 		"/" + repo + "/" + typ + "%2F" + id, "/" + repo + `\` + typ + `\` + id, "/" + repo + "/%" + "64ata/" + id,
 		"/../" + repo + "/config", "/s/./config", "/s/../config", "/s/.%2e/config", "/s/.hidden/config", "/s/%2e%2e%2f/config",
 		"/./s/config", "/../s/config", "/.hidden/r/config", "/s//config", "//r/config",
-		"/s/" + strings.Repeat("r", 129) + "/config", "/s/r r/config", "/s/ø/config", "/s/r\n/config",
+		"/s/" + strings.Repeat("r", 129) + "/config", "/s/r r/config", "/s/ø/config", "/s/R/config", "/S/r/config", "/s/r\n/config",
 		// One part too many, and too few.
 		"/n/" + repo + "/" + typ + "/" + id, "/s/config", "/config", "/s/" + typ + "/", "/s/" + typ + "/" + id,
 		// Reserved words.

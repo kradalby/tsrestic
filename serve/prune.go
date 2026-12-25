@@ -319,8 +319,9 @@ func (p *pruner) work(ctx context.Context, socket string) error {
 		// The index may be a client's lie about where the data is.
 		{"repair", "index", "--read-all-packs", retryLock},
 		// Finds what that index lacks, too: it leaves out packs that it cannot
-		// read, without an error.
-		{"check", readData(p.conf.ReadParts, time.Now()), retryLock},
+		// read, without an error. All data each time: a client chooses when a prune
+		// runs, and restic may keep a pack that lies in place of a good one.
+		{"check", "--read-data", retryLock},
 		append([]string{"forget", retryLock}, p.conf.Keep...),
 		// Not forget --prune, which leaves the rest of a killed run if there is
 		// nothing to forget.
@@ -362,17 +363,6 @@ func (p *pruner) checkDeletes() error {
 	}
 
 	return fmt.Errorf("%w: %d files are left", errDeletes, len(p.undeleted))
-}
-
-// readData takes another part each week.
-func readData(parts int, now time.Time) string {
-	if parts <= 1 {
-		return "--read-data"
-	}
-
-	week := int(now.Unix() / (7 * 24 * 60 * 60))
-
-	return fmt.Sprintf("--read-data-subset=%d/%d", week%parts+1, parts)
 }
 
 // checkUndo returns an error unless there is a recent snapshot of the dataset

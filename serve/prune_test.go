@@ -160,17 +160,14 @@ func (s *pruneSite) fakeRestic(t *testing.T) {
 }
 
 // keep sets the rules for a repository.
-func (s *site) keep(repo string, rules ...string) *config.Prune {
-	conf := &config.Prune{Keep: rules}
+func (s *site) keep(repo string, rules ...string) {
 	st := s.conf.Tailnets["n"].Stores["s"]
 
 	if st.Prune == nil {
 		st.Prune = map[string]*config.Prune{}
 	}
 
-	st.Prune[repo] = conf
-
-	return conf
+	st.Prune[repo] = &config.Prune{Keep: rules}
 }
 
 // fakes puts a script ahead of the program with that name.
@@ -765,28 +762,6 @@ func TestSnapshotGone(t *testing.T) {
 	require.Contains(t, out, errDates.Error())
 	require.Contains(t, out, gone+": the server does not have it")
 	require.Len(t, s.started(t), 1)
-}
-
-func TestReadParts(t *testing.T) {
-	require.Equal(t, "--read-data", readData(0, time.Now()))
-	require.Equal(t, "--read-data", readData(1, time.Now()))
-
-	asked := map[string]bool{}
-	for week := range 3 {
-		asked[readData(3, time.Now().AddDate(0, 0, 7*week))] = true
-	}
-
-	require.Equal(t, map[string]bool{
-		"--read-data-subset=1/3": true, "--read-data-subset=2/3": true, "--read-data-subset=3/3": true,
-	}, asked)
-
-	s := newPruneSite(t, "disk")
-	s.fill(t, "mine", 0)
-	s.keep("mine", keepTwo).ReadParts = 3
-
-	_, err := s.prune(t)
-	require.NoError(t, err)
-	require.Contains(t, s.started(t)[2], "--read-data-subset=")
 }
 
 // setForTesting changes a limit until the end of the test.

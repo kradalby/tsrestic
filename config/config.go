@@ -69,8 +69,6 @@ type Store struct {
 type Prune struct {
 	// Keep are the arguments for restic that say which snapshots stay.
 	Keep []string `koanf:"keep"`
-	// ReadParts is how many weeks it takes to read all data. Zero is one, too.
-	ReadParts int `koanf:"read_parts"`
 }
 
 // Load reads the HuJSON file at path. TSRESTIC_* variables override its top
@@ -252,8 +250,6 @@ func (p *Prune) check(repo string) error {
 		return errors.New("not a name of a repository")
 	case p == nil || len(p.Keep) == 0:
 		return errors.New("no --keep-* rule")
-	case p.ReadParts < 0:
-		return fmt.Errorf("%d parts to read", p.ReadParts)
 	}
 
 	for _, rule := range p.Keep {

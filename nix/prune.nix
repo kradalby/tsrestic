@@ -57,11 +57,6 @@ let
               description = "Duration for `restic forget --keep-${rule}`.";
             }
           );
-    readParts = lib.mkOption {
-      type = lib.types.ints.positive;
-      default = 1;
-      description = "Number of weeks over which to read all data, for a cloud where that is slow.";
-    };
   };
 
   storeOf = p: (cfg.settings.tailnets.${p.tailnet} or { }).stores.${p.store} or { };
@@ -107,7 +102,6 @@ in
       map (p: {
         tailnets.${p.tailnet}.stores.${p.store}.prune.${p.repo} = {
           keep = lib.mapAttrsToList (rule: value: "--keep-${rule}=${toString value}") (keepOf p);
-          read_parts = p.readParts;
         };
       }) prunes
     );

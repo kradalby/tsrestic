@@ -68,7 +68,6 @@ restic --retry-lock 2h backup /srv # waits for a prune
           "prune": {
             "web": {
               "keep": ["--keep-daily=7", "--keep-within=14d"],
-              "read_parts": 1,
             },
           },
         },
@@ -124,7 +123,6 @@ services.tsrestic.prune.web = {
   store = "disk";
   repo = "web";
   keep = { daily = 7; weekly = 5; within = "14d"; };
-  readParts = 1; # weeks over which to read all data, for a slow cloud
 };
 ```
 
@@ -144,7 +142,9 @@ A run stops at the first step that fails:
 5. Compare the time in each snapshot with its arrival. They may differ by 48 hours. One
    that differs more stops every run until a person removes it.
 6. `restic repair index --read-all-packs`, because a client can forge an index.
-7. `restic check` on all data, or on this week's part.
+7. `restic check --read-data`, on all data. restic may keep a pack that a client forged in
+   place of a good one, and only this finds it. From Jotta it is a slow download of the whole
+   repository, which has to end within the 24 hours: prune such a repository less often.
 8. `restic forget`, then `restic prune`. No backup is deleted before this. A file that the
    storage does not delete makes the run fail.
 
@@ -191,7 +191,6 @@ A person must remove these from the storage itself:
   for a big repository. If memory runs out, the kernel kills `restic` first: the prune
   fails and the server goes on.
 - Jotta ignores case: `jotta/web` and `jotta/Web` are one repository, but two in a grant.
-- With `readParts = 3`, a forged pack can pass for up to 3 weeks.
 - Never run the old rest-server on the same files once something prunes. It knows no hold.
 - During a prune, root on the server can read the password from the memory of `tsrestic` or
   `restic`. The module keeps it out of swap and core dumps. Go does not wipe every copy, so

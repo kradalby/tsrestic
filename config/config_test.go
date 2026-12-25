@@ -37,7 +37,7 @@ const example = `
           "path": "/nowhere/restic",
           "prune": {
             "web": { "keep": ["--keep-daily=7", "--keep-within=14d"] },
-            "db": { "keep": ["--keep-weekly=5"], "read_parts": 3 },
+            "db": { "keep": ["--keep-weekly=5"] },
           },
         },
         "jotta": { "rclone": "Jotta:" },
@@ -57,7 +57,7 @@ const example = `
 
 // generated is the example as builtins.toJSON writes it.
 const generated = `{"login_token_files":{"Jotta":"/run/credentials/tsrestic.service/jotta-Jotta"},"rclone_config":"/var/lib/tsrestic/rclone.conf","tailnets":{` +
-	`"home":{"auth_key_file":"/run/credentials/tsrestic.service/tskey-home","cap":"example.com/cap/tsrestic","hostname":"restic-tjoda","ops":true,"stores":{"jotta":{"rclone":"Jotta:"},"tjoda":{"path":"/nowhere/restic","prune":{"db":{"keep":["--keep-weekly=5"],"read_parts":3},"web":{"keep":["--keep-daily=7","--keep-within=14d"]}}}}},` +
+	`"home":{"auth_key_file":"/run/credentials/tsrestic.service/tskey-home","cap":"example.com/cap/tsrestic","hostname":"restic-tjoda","ops":true,"stores":{"jotta":{"rclone":"Jotta:"},"tjoda":{"path":"/nowhere/restic","prune":{"db":{"keep":["--keep-weekly=5"]},"web":{"keep":["--keep-daily=7","--keep-within=14d"]}}}}},` +
 	`"other":{"cap":"example.org/cap/tsrestic","control_url":"https://headscale.example.com","hostname":"restic-tjoda","prune_https":false,"stores":{"tjoda":{"path":"/nowhere/restic-other"}}}}}`
 
 func TestLoad(t *testing.T) {
@@ -77,7 +77,7 @@ func TestLoad(t *testing.T) {
 				Stores: map[string]*Store{
 					"tjoda": {Path: "/nowhere/restic", Prune: map[string]*Prune{
 						"web": {Keep: []string{"--keep-daily=7", "--keep-within=14d"}},
-						"db":  {Keep: []string{"--keep-weekly=5"}, ReadParts: 3},
+						"db":  {Keep: []string{"--keep-weekly=5"}},
 					}},
 					"jotta": {Rclone: "Jotta:"},
 				},
@@ -204,14 +204,14 @@ func TestSharedStorage(t *testing.T) {
 }
 
 func TestKeep(t *testing.T) {
-	check := func(parts int, keep ...string) error { return (&Prune{Keep: keep, ReadParts: parts}).check("mine") }
+	check := func(keep ...string) error { return (&Prune{Keep: keep}).check("mine") }
 
 	for _, rule := range []string{
 		"--keep-hourly=24", "--keep-daily=7", "--keep-weekly=5", "--keep-monthly=12", "--keep-yearly=75",
 		"--keep-within=14d", "--keep-within=1y5m7d2h", "--keep-within-hourly=2d", "--keep-within-daily=7d",
 		"--keep-within-weekly=1m", "--keep-within-monthly=1y", "--keep-within-yearly=75y",
 	} {
-		require.NoError(t, check(0, rule), rule)
+		require.NoError(t, check(rule), rule)
 	}
 
 	for _, keep := range [][]string{
@@ -236,10 +236,8 @@ func TestKeep(t *testing.T) {
 		{"--keep-daily=7", "--keep-last=3"},
 		{"--keep-daily=7", "0123abcd"},
 	} {
-		require.Error(t, check(0, keep...), keep)
+		require.Error(t, check(keep...), keep)
 	}
-
-	require.Error(t, check(-1, "--keep-daily=7"))
 }
 
 func TestRefused(t *testing.T) {

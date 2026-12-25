@@ -37,6 +37,18 @@
           "bench/**"
         ];
       };
+      # What bench/forged_index.sh builds, for the restic that the tests run.
+      forge =
+        pkgs:
+        pkgs.restic.overrideAttrs {
+          name = "tsrestic-forge";
+          outputs = [ "out" ];
+          postPatch = "cp ${./bench/forged_index_test.go} internal/repository/zz_forge_test.go";
+          buildPhase = "go test -c -tags forge -o $out ./internal/repository";
+          installPhase = "true";
+          doCheck = false;
+          doInstallCheck = false;
+        };
     in
     {
       overlays.default = final: _: { tsrestic = callApp final; };
@@ -79,6 +91,7 @@
               goRace = true;
               testFlags = [ "-shuffle=on" ];
               nativeCheckInputs = [ pkgs.restic ];
+              testEnv = "export FORGE_BIN=${forge pkgs}";
             }
           );
           golangci-lint = kn.goLint c;

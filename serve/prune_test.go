@@ -32,6 +32,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"tailscale.com/tailcfg"
 
@@ -1006,7 +1007,10 @@ func TestSlotForWork(t *testing.T) {
 	s.started(t)
 
 	// It saw no lock and now waits for the slot, when the client comes back.
-	require.NoError(t, s.pruneSlot.Acquire(t.Context(), 1))
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+
+	require.NoError(t, s.pruneSlot.Acquire(ctx, 1))
 	require.NoError(t, os.Remove(lock))
 	says(slot)
 	require.Equal(t, 200, s.add(t, "locks", "a lock"))
@@ -1014,9 +1018,6 @@ func TestSlotForWork(t *testing.T) {
 	says(client)
 
 	// It let go of the slot, or this would not get it.
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-	defer cancel()
-
 	require.NoError(t, s.pruneSlot.Acquire(ctx, 1))
 	require.False(t, s.isClosed())
 	require.Empty(t, s.started(t))
@@ -1033,8 +1034,12 @@ func TestSlotForWork(t *testing.T) {
 
 	s.watch(func(r *http.Request) {
 		if r.Method == http.MethodDelete && r.URL.Path == "/locks/"+id("a lock") {
-			free <- s.pruneSlot.TryAcquire(1)
-			s.pruneSlot.Release(1)
+			got := s.pruneSlot.TryAcquire(1)
+			if got {
+				s.pruneSlot.Release(1)
+			}
+
+			free <- got
 		}
 	})
 	s.pruneSlot.Release(1)
@@ -1046,6 +1051,7 @@ func TestSlotForWork(t *testing.T) {
 		require.Fail(t, "the run does not end", out.String())
 	}
 
+	require.Len(t, free, 1, "nobody removed the dead lock")
 	require.True(t, <-free)
 	require.NoFileExists(t, lock)
 }
@@ -1094,23 +1100,35 @@ func TestTooLong(t *testing.T) {
 	require.Empty(t, s.started(t))
 	s.pruneSlot.Release(1)
 
-	setForTesting(t, &runTime, 5*time.Second)
+	var reached atomic.Bool
+
 	s.watch(func(r *http.Request) {
 		if s.step() == "check" && strings.HasPrefix(r.URL.Path, "/data/") {
+			reached.Store(true)
 			await(t, r.Context().Done())
 		}
 	})
 
 	before := s.backups(t)
-	out, err := s.prune(t)
-	require.ErrorIs(t, err, prune.ErrFailed)
-	require.Contains(t, out, errTooLong.Error())
+
+	// A slow machine takes longer to get there.
+	for limit := 5 * time.Second; !reached.Load(); limit *= 2 {
+		require.Less(t, limit, time.Minute, "no check read any data")
+		setForTesting(t, &runTime, limit)
+
+		out, err := s.prune(t)
+		require.ErrorIs(t, err, prune.ErrFailed)
+		require.Contains(t, out, errTooLong.Error())
+	}
+
+	s.awaitRelease(t)
+	require.Empty(t, s.locks(t))
 	require.Equal(t, before, s.backups(t))
 
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	_, err = s.pruner(t).arrivals(ctx, "snapshots")
+	_, err := s.pruner(t).arrivals(ctx, "snapshots")
 	require.ErrorIs(t, err, context.Canceled)
 }
 
@@ -1279,17 +1297,23 @@ func TestOOMScore(t *testing.T) {
 	s := newPruneSite(t, "disk")
 	s.fill(t, "mine", fiveAges...)
 
-	var score atomic.Value
+	var (
+		once  sync.Once
+		score atomic.Value
+	)
 
 	s.watch(func(r *http.Request) {
 		if s.step() != "check" || !strings.HasPrefix(r.URL.Path, "/data/") {
 			return
 		}
 
-		pid, _ := s.last()
-		text, _ := os.ReadFile(fmt.Sprintf("/proc/%d/oom_score_adj", pid))
-		score.Store(string(text))
-		s.kill()
+		// restic reads several at a time, also while it dies.
+		once.Do(func() {
+			pid, pidErr := s.pid()
+			text, readErr := os.ReadFile(fmt.Sprintf("/proc/%d/oom_score_adj", pid))
+			score.Store(string(text))
+			assert.NoError(t, errors.Join(pidErr, readErr, s.kill()))
+		})
 	})
 
 	before := s.backups(t)

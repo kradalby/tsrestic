@@ -958,48 +958,111 @@ func TestSlotForWork(t *testing.T) {
 	lock := s.file("locks", id("a lock"))
 	require.Equal(t, 200, s.add(t, "locks", "a lock"))
 
-	waiting := s.inBackground(t.Context(), t, "mine")
+	out, done := &lockedBuffer{}, make(chan error, 1)
+
+	go func() { done <- prune.Ask(t.Context(), s.url+"/s/mine", []byte("geheim"), out) }()
+
+	heard := 0
+	// says waits until the run says it, after what the last call heard.
+	says := func(text string) {
+		t.Helper()
+
+		at := -1
+
+		require.Eventually(t, func() bool {
+			at = strings.Index(out.String()[heard:], text)
+
+			return at >= 0 || len(done) > 0
+		}, 20*time.Second, time.Millisecond)
+		require.GreaterOrEqual(t, at, 0, "it ended without %q: %s", text, out)
+		heard += at + len(text)
+	}
+
+	const client, slot = "waiting for clients", "waiting for other prunes"
+
+	says(client)
+
 	_, err := s.pruneWith(t.Context(), t, "second")
 	require.NoError(t, err)
-	require.Empty(t, waiting)
-
-	// Now it waits for the slot, and the client comes back.
-	require.NoError(t, s.pruneSlot.Acquire(t.Context(), 1))
+	require.NotContains(t, out.String(), slot)
 	s.started(t)
 
-	looks := make(chan struct{}, 10000)
-
-	s.watch(func(r *http.Request) {
-		if r.URL.Path == "/locks/" {
-			looks <- struct{}{}
-		}
-	})
+	// It saw no lock and now waits for the slot, when the client comes back.
+	require.NoError(t, s.pruneSlot.Acquire(t.Context(), 1))
 	require.NoError(t, os.Remove(lock))
-	require.Eventually(t, func() bool {
-		before := len(looks)
-		<-time.After(100 * time.Millisecond)
-
-		return len(looks) == before
-	}, 10*time.Second, time.Millisecond)
+	says(slot)
 	require.Equal(t, 200, s.add(t, "locks", "a lock"))
 	s.pruneSlot.Release(1)
+	says(client)
 
-	// It looks again, and lets go of the slot.
-	for len(looks) > 0 {
-		<-looks
-	}
+	// It let go of the slot, or this would not get it.
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
 
-	for range 3 {
-		<-looks
-	}
-
+	require.NoError(t, s.pruneSlot.Acquire(ctx, 1))
 	require.False(t, s.isClosed())
 	require.Empty(t, s.started(t))
-	require.NoError(t, s.pruneSlot.Acquire(t.Context(), 1))
+
+	// The next lock is dead. It goes without the slot, as storage may hang.
+	require.NoError(t, os.Remove(lock))
+	says(slot)
+	require.Equal(t, 200, s.add(t, "locks", "a lock"))
+
+	old := time.Now().Add(-36 * time.Minute)
+	require.NoError(t, os.Chtimes(lock, old, old))
+
+	free := make(chan bool, 1)
+
+	s.watch(func(r *http.Request) {
+		if r.Method == http.MethodDelete && r.URL.Path == "/locks/"+id("a lock") {
+			free <- s.pruneSlot.TryAcquire(1)
+			s.pruneSlot.Release(1)
+		}
+	})
 	s.pruneSlot.Release(1)
 
-	require.NoError(t, os.Remove(lock))
-	require.NoError(t, <-waiting)
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(time.Minute):
+		require.Fail(t, "the run does not end", out.String())
+	}
+
+	require.True(t, <-free)
+	require.NoFileExists(t, lock)
+}
+
+// restless is a client that comes back whenever a prune has the slot.
+type restless struct {
+	storage
+
+	looks *atomic.Int64
+}
+
+func (r restless) Each(ctx context.Context, typ string, visit remote.Visit) error {
+	if typ == typLocks && r.looks.Add(1)%3 != 2 {
+		return visit(id("a lock"), 1, time.Now())
+	}
+
+	return r.storage.Each(ctx, typ, visit)
+}
+
+// TestClientComesBack: the wait for clients has one limit, however often they
+// come.
+func TestClientComesBack(t *testing.T) {
+	s := newPruneSite(t, "disk")
+	s.fill(t, "mine", 0)
+	SetPollForTesting(t, 10*time.Millisecond, 200*time.Millisecond)
+	setForTesting(t, &runTime, 10*time.Second)
+
+	var looks atomic.Int64
+
+	s.wrap(func(next storage) storage { return restless{next, &looks} })
+
+	s.refused(t, prune.ErrFailed, errClients.Error())
+	require.Greater(t, looks.Load(), int64(3))
+	require.True(t, s.pruneSlot.TryAcquire(1))
+	s.pruneSlot.Release(1)
 }
 
 // TestTooLong: the limit counts from the call, so also while it waits.
@@ -1025,6 +1088,12 @@ func TestTooLong(t *testing.T) {
 	require.ErrorIs(t, err, prune.ErrFailed)
 	require.Contains(t, out, errTooLong.Error())
 	require.Equal(t, before, s.backups(t))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	_, err = s.pruner(t).arrivals(ctx, "snapshots")
+	require.ErrorIs(t, err, context.Canceled)
 }
 
 // TestStorageHangs: a run ends without a change that hangs. Its hold does not, and

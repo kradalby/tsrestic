@@ -285,10 +285,13 @@ func (p *pruner) endHold(closeSocket func()) error {
 // Clients would lose a backup to the hold, and must not keep the slot from
 // others while they work.
 func (p *pruner) takeSlot(ctx context.Context) error {
-	for {
-		if err := p.waitForClients(ctx); err != nil {
+	for left := waitTime; ; {
+		start := time.Now()
+		if err := p.waitForClients(ctx, left); err != nil {
 			return err
 		}
+
+		left -= time.Since(start)
 
 		p.sayf("waiting for other prunes")
 
@@ -296,8 +299,9 @@ func (p *pruner) takeSlot(ctx context.Context) error {
 			return context.Cause(ctx)
 		}
 
-		live, err := p.liveLocks(ctx)
-		if err == nil && live == 0 {
+		// A dead one is left to waitForClients, ahead of the slot.
+		locks, err := p.arrivals(ctx, typLocks)
+		if err == nil && len(locks) == 0 {
 			return nil
 		}
 
@@ -433,8 +437,8 @@ func (p *pruner) arrivals(ctx context.Context, typ string) (map[string]time.Time
 }
 
 // waitForClients returns when there is no lock.
-func (p *pruner) waitForClients(ctx context.Context) error {
-	ctx, cancel := context.WithTimeoutCause(ctx, waitTime, errClients)
+func (p *pruner) waitForClients(ctx context.Context, atMost time.Duration) error {
+	ctx, cancel := context.WithTimeoutCause(ctx, atMost, errClients)
 	defer cancel()
 
 	for {

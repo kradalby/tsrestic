@@ -108,8 +108,17 @@ func TestNobodyReads(t *testing.T) {
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		io.Copy(io.Discard, r.Body)
-		io.WriteString(w, strings.Repeat("a line\n", 1<<17))
-		<-r.Context().Done()
+
+		// Until the client hangs up, because a pipe may hold any amount.
+		for {
+			if _, err := io.WriteString(w, strings.Repeat("a line\n", 1000)); err != nil {
+				return
+			}
+
+			if err := http.NewResponseController(w).Flush(); err != nil {
+				return
+			}
+		}
 	}))
 	t.Cleanup(srv.Close)
 

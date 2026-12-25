@@ -312,10 +312,11 @@ with subtest("a server that is killed leaves a lock, which the next prune remove
     # The kill must hit restic at work, whose lock is a file with content.
     age_locks()
     # wait_until_succeeds looks once a second, and the whole run takes a few.
-    # The brackets keep grep from finding itself.
+    # It holds still for the look at what others can see of it, in which the
+    # brackets keep grep from finding itself.
     server.succeed(
-        f"until find {pruned}/locks -type f -size +0 -not -name '*.*' | grep .; do sleep 0.02; done;"
-        " pgrep -x restic;"
+        f"until find {pruned}/locks -type f -size +0 -not -name '*.*' | grep . &&"
+        " pkill -STOP -x .restic-wrapped; do sleep 0.02; done;"
         f" if grep -qas '{SECRET[:-1]}[{SECRET[-1]}]' /proc/[0-9]*/cmdline /proc/[0-9]*/environ;"
         " then exit 1; fi;"
         " systemctl kill -s KILL tsrestic",
@@ -335,7 +336,7 @@ with subtest("a server that is killed leaves a lock, which the next prune remove
         raise Exception(f"another end: {out}")
     if success() != [1] or snapshots() != 1:
         raise Exception(f"after the next run: {success()}, {snapshots()} snapshots")
-    server.fail(f"ls {pruned}/locks | grep .", "ls /run/tsrestic | grep .", "pgrep -x restic")
+    server.fail(f"ls {pruned}/locks | grep .", "ls /run/tsrestic | grep .", "pgrep -x .restic-wrapped")
     alpha.succeed(f"{r} check --read-data", f"{r} backup /data")
     server.fail(f"{find} /run /var /srv /tmp /etc", f"journalctl | grep {SECRET}")
 

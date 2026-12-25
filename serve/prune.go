@@ -233,9 +233,7 @@ func (p *pruner) run(ctx context.Context) (err error) {
 	}
 	defer p.slot.Release(1)
 
-	if p.root == "" {
-		p.sayf("the only undo is the trash of the cloud")
-	} else if err := p.checkUndo(ctx); err != nil {
+	if err := p.checkUndo(ctx); err != nil {
 		return err
 	}
 
@@ -326,17 +324,24 @@ func (p *pruner) work(ctx context.Context, socket string) error {
 		// read, without an error. All data each time: a client chooses when a prune
 		// runs, and restic may keep a pack that lies in place of a good one.
 		{"check", "--read-data", retryLock},
-		append([]string{"forget", retryLock}, p.conf.Keep...),
-		// Not forget --prune, which leaves the rest of a killed run if there is
-		// nothing to forget.
-		{"prune", retryLock},
 	} {
 		if err := p.restic(ctx, socket, p.out, args...); err != nil {
 			return err
 		}
 	}
 
-	return nil
+	// Again, because reading may have taken longer than a ZFS snapshot is kept.
+	if err := p.checkUndo(ctx); err != nil {
+		return err
+	}
+
+	if err := p.restic(ctx, socket, p.out, append([]string{"forget", retryLock}, p.conf.Keep...)...); err != nil {
+		return err
+	}
+
+	// Not forget --prune, which leaves the rest of a killed run if there is
+	// nothing to forget.
+	return p.restic(ctx, socket, p.out, "prune", retryLock)
 }
 
 // deleted remembers what became of a delete, or that restic stored the object
@@ -371,8 +376,14 @@ func (p *pruner) checkDeletes() error {
 }
 
 // checkUndo returns an error unless there is a recent snapshot of the dataset
-// that has the repository.
+// that has the repository. A cloud has none.
 func (p *pruner) checkUndo(ctx context.Context) error {
+	if p.root == "" {
+		p.sayf("the only undo is the trash of the cloud")
+
+		return nil
+	}
+
 	dataset, err := p.zfs(ctx, "list", "-H", "-o", "name", filepath.Join(p.root, p.name))
 	if err != nil {
 		return err

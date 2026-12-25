@@ -665,9 +665,27 @@ func TestUndo(t *testing.T) {
 		s.refused(t, prune.ErrFailed, errNoUndo.Error())
 	})
 
+	// It goes while restic reads.
+	gone := filepath.Join(t.TempDir(), "gone")
+
+	fakes(t, "zfs", zfsAnswers(fmt.Sprintf("[ -e '%s' ] || %s", gone, ago(time.Hour))))
+	s.watch(func(*http.Request) {
+		if s.step() == "check" {
+			os.WriteFile(gone, nil, 0o600)
+		}
+	})
+
+	before := s.backups(t)
+	out, err := s.prune(t)
+	require.ErrorIs(t, err, prune.ErrFailed)
+	require.Contains(t, out, "has no snapshot")
+	require.Equal(t, "check", s.step())
+	require.Equal(t, before, s.backups(t))
+	s.watch(func(*http.Request) {})
+
 	fakes(t, "zfs", zfsAnswers(ago(24*time.Hour)+"; "+ago(26*time.Hour)))
 
-	_, err := s.prune(t)
+	_, err = s.prune(t)
 	require.NoError(t, err)
 }
 

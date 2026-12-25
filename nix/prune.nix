@@ -111,9 +111,10 @@ in
       }
     '';
     description = ''
-      Repositories to prune when a client asks for it with `tsrestic prune`. One
-      that is not here is never pruned. The client needs a grant with the action
-      `prune`, and sends the password: none is kept on this machine.
+      Repositories to prune when a client asks for it with `tsrestic prune`. A rule
+      in `settings` counts too: only a repository that is in neither is never
+      pruned. The client needs a grant with the action `prune`, and sends the
+      password: none is kept on this machine.
     '';
   };
 

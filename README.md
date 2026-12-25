@@ -151,7 +151,7 @@ A run stops at the first step that fails:
    for the same repository gets a 409.
 2. Wait for the prune of another repository, and then look for client locks again.
 3. Look for an undo. A disk needs a ZFS snapshot less than 25 hours old, here and again right
-   before step 8.
+   before step 8. Nothing holds that snapshot after this, so keep each one for some days.
 4. Take a hold: uploads get a 503 until the run ends.
 5. Compare the time in each snapshot with its arrival. They may differ by 48 hours. One
    that differs more stops every run until a person removes it.

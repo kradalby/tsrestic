@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
 	"time"
@@ -21,11 +22,21 @@ const (
 	// Done is the last line of an answer, and only after all went well. The
 	// status of the answer is out long before that.
 	Done = "tsrestic: prune done"
+	// MaxPassword is the longest password that a server takes, in bytes.
+	MaxPassword = 4 << 10
 )
+
+// acceptTime is what a server gets to accept a call. Its first certificate takes
+// a while to make.
+var acceptTime = 2 * time.Minute
 
 var (
 	// ErrURL means that the repository is not named by a plain URL.
 	ErrURL = errors.New("not http(s)://<host>/<store>/<repo>")
+	// ErrPassword means that no server would take the password.
+	ErrPassword = errors.New("the password is blank or too long")
+	// ErrSilent means that the server never got the password.
+	ErrSilent = errors.New("the server did not accept the call in time")
 	// ErrRefused means that nothing was started.
 	ErrRefused = errors.New("the server refused")
 	// ErrCutOff means that nobody can say what became of the run.
@@ -43,21 +54,42 @@ func Ask(ctx context.Context, repo string, password []byte, out io.Writer) error
 		return ErrURL
 	}
 
+	if len(password) > MaxPassword || len(bytes.TrimSpace(password)) == 0 {
+		return ErrPassword
+	}
+
 	u.Path = strings.TrimSuffix(u.Path, "/") + "/"
 	u.RawQuery = Query
+
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+
+	// From the first packet to the consent, or a server that hangs would never
+	// let the timer of the client try again.
+	silent := time.AfterFunc(acceptTime, func() { cancel(ErrSilent) })
+
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{Got100Continue: func() { silent.Stop() }})
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(password))
 	if err != nil {
 		return fmt.Errorf("asking for a prune: %w", err)
 	}
 
-	// The password leaves only once the server wants it, so never if it refuses.
+	// The password leaves only once the server wants it. Without Close, net/http
+	// sends it after a refusal too, to use the connection again.
 	req.Header.Set("Expect", "100-continue")
 
-	// The bare transport takes no proxy and follows no redirect.
-	transport := &http.Transport{ExpectContinueTimeout: time.Hour, DisableKeepAlives: true}
+	req.Close = true
+
+	// The bare transport takes no proxy and follows no redirect. It sends the
+	// password unasked after ExpectContinueTimeout, which silent is ahead of.
+	transport := &http.Transport{ExpectContinueTimeout: 2 * acceptTime, Protocols: new(http.Protocols)}
+	// HTTP/2 has rules of its own for all this.
+	transport.Protocols.SetHTTP1(true)
 
 	resp, err := transport.RoundTrip(req)
+	silent.Stop()
+
 	if err != nil {
 		return fmt.Errorf("asking for a prune: %w", err)
 	}

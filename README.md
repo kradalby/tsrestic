@@ -113,7 +113,8 @@ tsrestic prune --password-file /run/agenix/restic-web https://restic.example.ts.
 ```
 
 It prints what the server does. The exit code is 0 only if all went well. HTTPS needs the
-full name of the server, and its first call may fail while the certificate is made.
+full name of the server, and its first call may fail while the certificate is made. The
+password leaves the client only once the server accepts the call, for which it has 2 minutes.
 
 The server has the rules. A repository without any is never pruned:
 

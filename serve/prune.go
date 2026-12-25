@@ -37,8 +37,7 @@ var (
 )
 
 const (
-	maxPassword = 4 << 10
-	undoAge     = 25 * time.Hour
+	undoAge = 25 * time.Hour
 	// lockAge is more than the 30 minutes after which restic gives up a lock
 	// that it could not refresh.
 	lockAge = 35 * time.Minute
@@ -88,6 +87,8 @@ func (n *node) prune(w *counted, r *http.Request, st *store, t target, caller st
 		return errPlain
 	case conf == nil:
 		return errNoPrune
+	case r.ContentLength > prune.MaxPassword:
+		return errTooLarge
 	}
 
 	repo, err := st.repository(t.repo, true)
@@ -108,23 +109,21 @@ func (n *node) prune(w *counted, r *http.Request, st *store, t target, caller st
 	}
 	defer wr.pruning.Unlock()
 
-	// To the end, or the server would not see the client leave.
-	password, err := io.ReadAll(io.LimitReader(r.Body, maxPassword+1))
+	// It never has to grow, which would leave a copy. Read to the end, or the
+	// server would not see the client leave.
+	buf := bytes.NewBuffer(make([]byte, 0, prune.MaxPassword+1+bytes.MinRead))
+	_, err = buf.ReadFrom(io.LimitReader(r.Body, prune.MaxPassword+1))
+
+	password := buf.Bytes()
 	defer clear(password)
 
 	switch {
 	case err != nil:
 		return fmt.Errorf("%w: %w", errAborted, err)
-	case len(password) > maxPassword:
+	case len(password) > prune.MaxPassword:
 		return errTooLarge
 	case len(bytes.TrimSpace(password)) == 0:
 		return errNoPassword
-	}
-
-	// A prune takes longer than any other request may.
-	conn := http.NewResponseController(w.ResponseWriter)
-	if err := conn.SetReadDeadline(time.Time{}); err != nil {
-		return fmt.Errorf("%w: clearing the deadline: %w", errBackend, err)
 	}
 
 	ctx, end := context.WithCancelCause(context.WithoutCancel(r.Context()))
@@ -142,7 +141,7 @@ func (n *node) prune(w *counted, r *http.Request, st *store, t target, caller st
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 
-	out := &stream{w: w, conn: conn, gone: func() { end(errGone) }}
+	out := &stream{w: w, conn: http.NewResponseController(w.ResponseWriter), gone: func() { end(errGone) }}
 	p := &pruner{
 		repository: repo, target: t, conf: conf, password: password, slot: n.pruneSlot, out: out,
 		log: n.log.With("repo", t.name()),

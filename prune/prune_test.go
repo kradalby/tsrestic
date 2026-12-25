@@ -3,11 +3,17 @@ package prune
 import (
 	"bufio"
 	"bytes"
+	"context"
+	"crypto/tls"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -63,14 +69,16 @@ func TestAsk(t *testing.T) {
 	}
 }
 
-// TestRefusedKeepsPassword: a server that does not ask for the password never
-// gets it.
-func TestRefusedKeepsPassword(t *testing.T) {
+// call asks a server that reads one request, sends answer and then waits for the
+// client to hang up. It returns all that came after the header.
+func call(t *testing.T, answer string) (sent string, err error) {
+	t.Helper()
+
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer ln.Close()
 
-	sent := make(chan string, 1)
+	rest := make(chan string, 1)
 
 	go func() {
 		conn, err := ln.Accept()
@@ -86,17 +94,106 @@ func TestRefusedKeepsPassword(t *testing.T) {
 			return
 		}
 
-		io.WriteString(conn, "HTTP/1.1 403 Forbidden\r\nContent-Length: 3\r\nConnection: close\r\n\r\nno\n")
+		io.WriteString(conn, answer)
 
-		// All until the client hangs up.
-		rest, _ := io.ReadAll(r)
-		sent <- req.Header.Get("Expect") + string(rest)
+		// A client that keeps the connection has said all by then.
+		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+
+		after, _ := io.ReadAll(r)
+		rest <- req.Header.Get("Expect") + string(after)
 	}()
 
 	err = Ask(t.Context(), "http://"+ln.Addr().String()+"/disk/web", []byte("geheim"), io.Discard)
-	require.ErrorIs(t, err, ErrRefused)
-	require.ErrorContains(t, err, "403 Forbidden: no")
-	require.Equal(t, "100-continue", <-sent)
+
+	return <-rest, err
+}
+
+// TestRefusedKeepsPassword: a server that does not ask for the password never
+// gets it.
+func TestRefusedKeepsPassword(t *testing.T) {
+	for _, header := range []string{"Connection: close\r\n", ""} {
+		sent, err := call(t, "HTTP/1.1 403 Forbidden\r\nContent-Length: 3\r\n"+header+"\r\nno\n")
+		require.ErrorIs(t, err, ErrRefused)
+		require.ErrorContains(t, err, "403 Forbidden: no")
+		require.Equal(t, "100-continue", sent, header)
+	}
+}
+
+func setAcceptTimeForTesting(t *testing.T, d time.Duration) {
+	t.Helper()
+
+	before := acceptTime
+	acceptTime = d
+
+	t.Cleanup(func() { acceptTime = before })
+}
+
+func TestSilence(t *testing.T) {
+	setAcceptTimeForTesting(t, 100*time.Millisecond)
+
+	sent, err := call(t, "")
+	require.ErrorIs(t, err, ErrSilent)
+	require.Equal(t, "100-continue", sent)
+
+	// Nothing accepts here, so TLS never starts.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	require.ErrorIs(t, Ask(ctx, "https://"+ln.Addr().String()+"/disk/web", []byte("geheim"), io.Discard), ErrSilent)
+
+	// A run takes as long as it takes.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		<-time.After(3 * acceptTime)
+		io.WriteString(w, Done+"\n")
+	}))
+	t.Cleanup(srv.Close)
+
+	require.NoError(t, Ask(t.Context(), srv.URL+"/disk/web", []byte("geheim"), io.Discard))
+}
+
+// TestHTTP1: what holds the password back is made for that version.
+func TestHTTP1(t *testing.T) {
+	offered := make(chan []string, 1)
+	srv := httptest.NewUnstartedServer(nil)
+	srv.TLS = &tls.Config{GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		offered <- hello.SupportedProtos
+
+		return nil, errors.New("seen enough")
+	}}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	require.Error(t, Ask(t.Context(), srv.URL+"/disk/web", []byte("geheim"), io.Discard))
+	require.NotContains(t, <-offered, "h2")
+}
+
+func TestPassword(t *testing.T) {
+	var conns atomic.Int64
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		io.WriteString(w, Done+"\n")
+	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			conns.Add(1)
+		}
+	}
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	for _, password := range []string{"", " \n", strings.Repeat("x", MaxPassword+1)} {
+		require.ErrorIs(t, Ask(t.Context(), srv.URL+"/disk/web", []byte(password), io.Discard), ErrPassword)
+	}
+
+	require.Zero(t, conns.Load())
+	require.NoError(t, Ask(t.Context(), srv.URL+"/disk/web", bytes.Repeat([]byte("x"), MaxPassword), io.Discard))
+	require.EqualValues(t, 1, conns.Load())
 }
 
 func TestURL(t *testing.T) {

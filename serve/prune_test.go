@@ -493,27 +493,36 @@ func TestPruneRefused(t *testing.T) {
 		before := s.mine(t)
 
 		for name, tt := range map[string]struct {
-			grant    string
-			repo     string
-			password string
-			want     string
+			grant string
+			repo  string
+			want  string
 		}{
-			"no prune action": {`{"action":["read","append"],"repo":["s/*"]}`, "mine", "geheim", "403 Forbidden: action on"},
-			"other repo":      {`{"action":["prune"],"repo":["s/other"]}`, "mine", "geheim", "403 Forbidden: action on"},
-			"no rules":        {`{"action":["prune"],"repo":["s/*"]}`, "other", "geheim", "403 Forbidden: the server has no prune rules"},
-			"no repository":   {`{"action":["prune"],"repo":["s/*"]}`, "missing", "geheim", "404 Not Found"},
-			"no password":     {`{"action":["prune"],"repo":["s/*"]}`, "mine", "\n", "400 Bad Request: no password"},
-			"a long password": {`{"action":["prune"],"repo":["s/*"]}`, "mine", strings.Repeat("x", maxPassword+1), "413"},
+			"no prune action": {`{"action":["read","append"],"repo":["s/*"]}`, "mine", "403 Forbidden: action on"},
+			"other repo":      {`{"action":["prune"],"repo":["s/other"]}`, "mine", "403 Forbidden: action on"},
+			"no rules":        {`{"action":["prune"],"repo":["s/*"]}`, "other", "403 Forbidden: the server has no prune rules"},
+			"no repository":   {`{"action":["prune"],"repo":["s/*"]}`, "missing", "404 Not Found"},
 		} {
 			s.tailnet.grant(tailcfg.RawMessage(tt.grant))
 
-			err := prune.Ask(t.Context(), s.url+"/s/"+tt.repo, []byte(tt.password), io.Discard)
+			err := prune.Ask(t.Context(), s.url+"/s/"+tt.repo, []byte("geheim"), io.Discard)
 			require.ErrorIs(t, err, prune.ErrRefused, name)
 			require.ErrorContains(t, err, tt.want, name)
 		}
 
+		s.tailnet.grant(`{"action":["prune"],"repo":["s/*"]}`)
+
+		// The command of a client does not send these.
+		require.Equal(t, 400, first(s.do(t, http.MethodPost, "/s/mine/?prune=true", "\n")))
+		require.Equal(t, 413, s.raw(t, "POST /s/mine/?prune=true HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"+
+			fmt.Sprintf("%x\r\n%s\r\n0\r\n\r\n", prune.MaxPassword+1, strings.Repeat("x", prune.MaxPassword+1))))
+
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/s/mine/?prune=true", unread{t})
+		req.ContentLength = prune.MaxPassword + 1
+		rec := httptest.NewRecorder()
+		s.handler.ServeHTTP(rec, req)
+		require.Equal(t, 413, rec.Code)
+
 		if backend == "disk" {
-			s.tailnet.grant(`{"action":["prune"],"repo":["s/*"]}`)
 			require.NoError(t, os.Remove(filepath.Join(s.root, "s", marker)))
 			require.ErrorContains(t, prune.Ask(t.Context(), s.url+"/s/mine", []byte("geheim"), io.Discard), "503")
 		}
@@ -913,6 +922,39 @@ func TestOneAtATime(t *testing.T) {
 		require.NoError(t, <-running)
 		require.NoError(t, <-second)
 	})
+}
+
+// keeper is a body that keeps the memory it was read into.
+type keeper struct {
+	io.Reader
+
+	into *[]byte
+}
+
+func (k keeper) Read(p []byte) (int, error) {
+	if *k.into == nil {
+		*k.into = p
+	}
+
+	return k.Reader.Read(p)
+}
+
+func (keeper) Close() error { return nil }
+
+func TestPasswordWiped(t *testing.T) {
+	s := newPruneSite(t, "disk")
+	s.fill(t, "mine", 0)
+
+	password := strings.Repeat("geheim", 600)
+
+	var memory []byte
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/s/mine/?prune=true", keeper{strings.NewReader(password), &memory})
+	s.handler.ServeHTTP(httptest.NewRecorder(), req)
+
+	require.Contains(t, s.journal.String(), "prune asked for")
+	require.GreaterOrEqual(t, len(memory), len(password))
+	require.Equal(t, make([]byte, len(password)), memory[:len(password)])
 }
 
 // TestHold: nothing gets added during a prune, or while it waits for uploads. An

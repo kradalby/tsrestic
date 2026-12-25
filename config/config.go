@@ -122,7 +122,8 @@ func Load(path string) (*Config, error) {
 	}
 
 	for name, t := range cfg.Tailnets {
-		if t != nil && !k.Exists("tailnets"+delim+name+delim+"prune_https") {
+		// A null must not turn it off.
+		if t != nil && k.Get("tailnets"+delim+name+delim+"prune_https") == nil {
 			t.PruneHTTPS = true
 		}
 	}

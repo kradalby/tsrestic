@@ -91,7 +91,10 @@ func TestLoad(t *testing.T) {
 		},
 	}
 
-	for _, text := range []string{example, generated} {
+	null := strings.Replace(example, `"ops": true,`, `"ops": true, "prune_https": null,`, 1)
+	require.NotEqual(t, example, null)
+
+	for _, text := range []string{example, generated, null} {
 		got, err := load(t, text)
 		require.NoError(t, err)
 		require.Empty(t, cmp.Diff(want, got))

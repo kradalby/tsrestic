@@ -513,6 +513,7 @@ func TestPruneRefused(t *testing.T) {
 		}
 
 		if backend == "disk" {
+			s.tailnet.grant(`{"action":["prune"],"repo":["s/*"]}`)
 			require.NoError(t, os.Remove(filepath.Join(s.root, "s", marker)))
 			require.ErrorContains(t, prune.Ask(t.Context(), s.url+"/s/mine", []byte("geheim"), io.Discard), "503")
 		}

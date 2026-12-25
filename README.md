@@ -187,7 +187,8 @@ A person must remove these from the storage itself:
 - This keeps the server within 1 GiB. Without the module, set `GOMEMLIMIT=800MiB`.
 - A prune needs about 0.5 GiB for each million blobs, and only one runs at a time. The
   module allows 3 GiB for the server and `restic` together: raise `MemoryMax` of the unit
-  for a big repository. If the kernel kills `restic`, the prune fails and the server goes on.
+  for a big repository. If memory runs out, the kernel kills `restic` first: the prune
+  fails and the server goes on.
 - Jotta ignores case: `jotta/web` and `jotta/Web` are one repository, but two in a grant.
 - With `readParts = 3`, a forged pack can pass for up to 3 weeks.
 - Never run the old rest-server on the same files once something prunes. It knows no hold.

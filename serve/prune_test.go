@@ -1067,6 +1067,67 @@ func TestStorageHangs(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// TestTooMany: a client cannot fill the memory of the server.
+func TestTooMany(t *testing.T) {
+	s := newPruneSite(t, "disk")
+	s.fill(t, "mine", 30*time.Hour, 0)
+	setForTesting(t, &maxSnapshots, 100)
+	s.refused(t, prune.ErrFailed, errTooMany.Error())
+	require.Len(t, s.started(t), 1)
+
+	s.wrap(func(next storage) storage { return endless{next} })
+
+	for _, typ := range []string{typLocks, "snapshots"} {
+		_, err := s.pruner(t).arrivals(t.Context(), typ)
+		require.ErrorIs(t, err, errTooMany)
+	}
+}
+
+// endless has more objects than anyone may hold.
+type endless struct{ storage }
+
+func (endless) Each(_ context.Context, _ string, visit remote.Visit) error {
+	for i := range 2 * maxArrivals {
+		if err := visit(strconv.Itoa(i), 1, time.Now()); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// TestFirstToGo: the kernel takes restic if memory runs out, and the server goes
+// on.
+func TestFirstToGo(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("needs /proc")
+	}
+
+	s := newPruneSite(t, "disk")
+	s.fill(t, "mine", fiveAges...)
+
+	var score atomic.Value
+
+	s.watch(func(r *http.Request) {
+		if s.step() != "check" || !strings.HasPrefix(r.URL.Path, "/data/") {
+			return
+		}
+
+		pid, _ := s.last()
+		text, _ := os.ReadFile(fmt.Sprintf("/proc/%d/oom_score_adj", pid))
+		score.Store(string(text))
+		s.kill()
+	})
+
+	before := s.backups(t)
+	out, err := s.prune(t)
+	require.ErrorIs(t, err, prune.ErrFailed)
+	require.Contains(t, out, "restic check: signal: killed")
+	require.Equal(t, "1000\n", score.Load())
+	require.Equal(t, before, s.backups(t))
+	require.Equal(t, 200, s.add(t, "data", "x"))
+}
+
 // keeper is a body that keeps the memory it was read into.
 type keeper struct {
 	io.Reader

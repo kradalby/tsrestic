@@ -35,6 +35,8 @@ var (
 	errStopping = errors.New("the server stops")
 	errGone     = errors.New("the client is gone")
 	errTooLong  = errors.New("it takes too long")
+	// errTooMany means more than the server may hold in memory for a client.
+	errTooMany = errors.New("too much to read")
 	// errDraining means that the hold outlasts the run.
 	errDraining = errors.New("the storage is still busy with a change")
 )
@@ -51,6 +53,8 @@ const (
 	retryLock = "--retry-lock=30m"
 	// interruptTime is what restic gets to remove its lock.
 	interruptTime = 30 * time.Second
+	// maxArrivals bounds the names that a client can make the server hold.
+	maxArrivals = 100_000
 	// sayTime is for a client that is there, but does not read.
 	sayTime = time.Minute
 )
@@ -63,6 +67,9 @@ var (
 	runTime = 24 * time.Hour
 	// drainTime is less than what stopTime leaves after interruptTime.
 	drainTime = 20 * time.Second
+	// maxSnapshots is for the list of restic, in bytes. A client chooses how long
+	// the tags in it are.
+	maxSnapshots = 64 << 20
 )
 
 // pruner deletes the old backups of a repository. A client may have added
@@ -384,6 +391,9 @@ func (p *pruner) arrivals(ctx context.Context, typ string) (map[string]time.Time
 
 	if err := p.storage.Each(ctx, typ, func(name string, _ int64, at time.Time) error {
 		times[name] = at
+		if len(times) > maxArrivals {
+			return errTooMany
+		}
 
 		return nil
 	}); err != nil {
@@ -457,8 +467,11 @@ func (p *pruner) removeLock(ctx context.Context, lock string) error {
 // checkDates compares the time that each snapshot claims with that of its
 // arrival, which no client chooses.
 func (p *pruner) checkDates(ctx context.Context, socket string) error {
-	var out bytes.Buffer
-	if err := p.restic(ctx, socket, &out, "snapshots", "--json", "--no-lock"); err != nil {
+	listing, tooMany := context.WithCancelCause(ctx)
+	defer tooMany(nil)
+
+	out := &capped{full: func() { tooMany(errTooMany) }}
+	if err := p.restic(listing, socket, out, "snapshots", "--json", "--no-lock"); err != nil {
 		return err
 	}
 
@@ -466,7 +479,7 @@ func (p *pruner) checkDates(ctx context.Context, socket string) error {
 		ID   string    `json:"id"`
 		Time time.Time `json:"time"`
 	}
-	if err := json.Unmarshal(out.Bytes(), &snapshots); err != nil {
+	if err := json.Unmarshal(out.buf.Bytes(), &snapshots); err != nil {
 		return fmt.Errorf("reading snapshots: %w", err)
 	}
 
@@ -499,6 +512,22 @@ func (p *pruner) checkDates(ctx context.Context, socket string) error {
 	return nil
 }
 
+// capped keeps up to maxSnapshots bytes. More ends the run by full.
+type capped struct {
+	buf  bytes.Buffer
+	full func()
+}
+
+func (c *capped) Write(p []byte) (int, error) {
+	if c.buf.Len()+len(p) > maxSnapshots {
+		c.full()
+
+		return len(p), nil
+	}
+
+	return c.buf.Write(p)
+}
+
 func (p *pruner) restic(ctx context.Context, socket string, stdout io.Writer, args ...string) error {
 	p.sayf("restic %s", strings.Join(args, " "))
 
@@ -517,7 +546,17 @@ func (p *pruner) restic(ctx context.Context, socket string, stdout io.Writer, ar
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGINT) }
 	cmd.WaitDelay = interruptTime
 
-	err := cmd.Run()
+	err := cmd.Start()
+	if err == nil {
+		// The first to go if memory runs out, and not the server.
+		oom := fmt.Sprintf("/proc/%d/oom_score_adj", cmd.Process.Pid)
+		if err := os.WriteFile(oom, []byte("1000"), 0); err != nil {
+			p.log.Warn("the server may be killed in place of restic", "err", err)
+		}
+
+		err = cmd.Wait()
+	}
+
 	// restic calls it a success when it may not delete a pack.
 	if cause := context.Cause(ctx); cause != nil {
 		err = cause

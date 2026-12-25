@@ -2,7 +2,8 @@
 
 Append-only [restic](https://restic.net) repositories over Tailscale. A machine can add
 to its repository and read it, but not delete or change what is there. So whoever breaks
-into the machine cannot destroy its backups.
+into the machine cannot destroy its backups. A [prune](#prune) limits that to the snapshots
+in a window of at least 7 days: over time, such a person can push out older ones.
 
 - `tsrestic serve` joins one or more tailnets and stores repositories on disk or in
   Jottacloud. It stores no repository password.
@@ -133,11 +134,11 @@ services.tsrestic.prune.web = {
 };
 ```
 
-`keep` needs a `within` of at least 7 days, as in `1y5m14d12h`, which keeps all snapshots of
-that time up to the newest. A client can fill the other rules with junk that has an honest
-date, and so push out good snapshots, but not those in this window. Make it longer than you
-need to notice a break-in. A month always counts as more than 7 days. For the same reason
-there is no `last`.
+`keep` needs a `within` of at least 7 days, as in `1y5m14d12h`. It keeps all snapshots of
+that time up to the newest, and no client can push one of these out. Older ones, which only
+the other rules keep, a client can push out over time with junk that has an honest date. So
+make the window longer than you need to notice a break-in. A month always counts as more than
+7 days. There is no `last`.
 
 Without the module, `restic` must be in `PATH`, and `zfs` for a disk.
 

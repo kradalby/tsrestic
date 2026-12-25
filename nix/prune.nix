@@ -77,7 +77,13 @@ let
       unit = lib.elemAt units;
     in
     unit 1 > 0 || unit 3 > 0 || unit 5 * 24 + unit 7 >= 7 * 24;
-  onDisk = lib.any (p: storeOf p ? path) prunes;
+  # Of the merged settings, which may have rules that are not from cfg.prune.
+  pruned = lib.filter (store: (store.prune or { }) != { }) (
+    lib.concatMap (tailnet: lib.attrValues (tailnet.stores or { })) (
+      lib.attrValues (cfg.settings.tailnets or { })
+    )
+  );
+  onDisk = lib.any (store: store ? path) pruned;
 in
 {
   options.services.tsrestic.prune = lib.mkOption {
@@ -101,7 +107,19 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    assertions = lib.concatLists (
+    assertions = [
+      {
+        assertion = lib.allUnique (
+          map (p: [
+            p.tailnet
+            p.store
+            p.repo
+          ]) prunes
+        );
+        message = "services.tsrestic.prune names a repository twice.";
+      }
+    ]
+    ++ lib.concatLists (
       lib.mapAttrsToList (name: p: [
         {
           assertion = storeOf p ? path || storeOf p ? rclone;
@@ -122,7 +140,7 @@ in
       }) prunes
     );
 
-    systemd.services.tsrestic = lib.mkIf (prunes != [ ]) {
+    systemd.services.tsrestic = lib.mkIf (pruned != [ ]) {
       path = [ pkgs.restic ] ++ lib.optional onDisk config.boot.zfs.package;
       environment.RESTIC_CACHE_DIR = "/var/cache/tsrestic/restic";
       serviceConfig = lib.mkIf onDisk {

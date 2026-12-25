@@ -110,6 +110,10 @@
               );
           in
           {
+            module = import ./nix/tests/module.nix {
+              inherit nixpkgs pkgs;
+              module = self.nixosModules.default;
+            };
             vm = vmTest ./nix/tests/service.nix;
             grants = vmTest ./nix/tests/grants.nix;
           }

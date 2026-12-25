@@ -12,6 +12,7 @@ func TestCheck(t *testing.T) {
 		good  = `{"action":["read","append"],"repo":["ldn/a","ldn/b.c"]}`
 		read  = `{"action":["read"],"repo":["ldn/a"]}`
 		write = `{"action":["append"],"repo":["ldn/a"]}`
+		prune = `{"action":["prune"],"repo":["ldn/a"]}`
 	)
 
 	for name, tt := range map[string]struct {
@@ -27,6 +28,11 @@ func TestCheck(t *testing.T) {
 		"read gives no append":      {[]tailcfg.RawMessage{read}, Append, "ldn/a", ErrNotGranted},
 		"append only, append":       {[]tailcfg.RawMessage{write}, Append, "ldn/a", nil},
 		"append gives no read":      {[]tailcfg.RawMessage{write}, Read, "ldn/a", ErrNotGranted},
+		"prune only, prune":         {[]tailcfg.RawMessage{prune}, Prune, "ldn/a", nil},
+		"prune, other repo":         {[]tailcfg.RawMessage{prune}, Prune, "ldn/b.c", ErrNotGranted},
+		"prune gives no read":       {[]tailcfg.RawMessage{prune}, Read, "ldn/a", ErrNotGranted},
+		"prune gives no append":     {[]tailcfg.RawMessage{prune}, Append, "ldn/a", ErrNotGranted},
+		"the others give no prune":  {[]tailcfg.RawMessage{good}, Prune, "ldn/a", ErrNotGranted},
 		"actions add up, read":      {[]tailcfg.RawMessage{read, write}, Read, "ldn/a", nil},
 		"actions add up, append":    {[]tailcfg.RawMessage{read, write}, Append, "ldn/a", nil},
 		"names add up":              {[]tailcfg.RawMessage{good, `{"action":["read"],"repo":["ldn/d"]}`}, Read, "ldn/d", nil},

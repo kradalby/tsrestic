@@ -22,6 +22,8 @@ const (
 	Read Action = "read"
 	// Append adds objects, and removes locks.
 	Append Action = "append"
+	// Prune starts the prune that the server has configured.
+	Prune Action = "prune"
 )
 
 var (
@@ -77,7 +79,7 @@ func decode(raw tailcfg.RawMessage) (grant, error) {
 	}
 
 	for _, a := range g.Action {
-		if a != Read && a != Append {
+		if a != Read && a != Append && a != Prune {
 			return g, fmt.Errorf("unknown action %q", a)
 		}
 	}

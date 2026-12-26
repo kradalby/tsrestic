@@ -118,6 +118,7 @@
           {
             module = import ./nix/tests/module.nix {
               inherit nixpkgs pkgs;
+              inherit (c) package;
               module = self.nixosModules.default;
             };
             vm = vmTest ./nix/tests/service.nix;

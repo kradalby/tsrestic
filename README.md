@@ -208,6 +208,9 @@ A person must remove these from the storage itself:
 - One client can have 12 connections open, and all clients together 32. The server hangs
   up on the rest, and restic tries again for 15 minutes.
 - This keeps the server within 1 GiB. Without the module, set `GOMEMLIMIT=800MiB`.
+- Only the Nix package has the gVisor patches without which a restore crawls where packets
+  arrive out of order. They need `TS_NETSTACK_ENABLE_RACK=true`, which the module sets for it.
+  Never set that for another build: a restore then crawls after packet loss.
 - A prune needs about 0.5 GiB for each million blobs, and only one runs at a time. The
   module allows 3 GiB for the server and `restic` together: raise `MemoryMax` of the unit
   for a big repository. If memory runs out, the kernel prefers to kill `restic`,

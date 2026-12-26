@@ -154,6 +154,11 @@ in
       # One process joins tailnets of several owners, and the log of one is not
       # for the others' Tailscale account.
       environment.TS_NO_LOGS_NO_SUPPORT = lib.mkDefault "true";
+      # TODO(gvisor-patches): RACK is TCP's loss detection by time. Tailscale turns
+      # it off, and without the patches of package.nix it stalls after packet loss.
+      environment.TS_NETSTACK_ENABLE_RACK = lib.mkIf (cfg.package.gvisorPatched or false) (
+        lib.mkDefault "true"
+      );
       # Uploads for a cloud wait there, and /tmp may be in memory.
       environment.TMPDIR = "/var/cache/tsrestic";
       # Below MemoryMax, so that Go collects before the kernel kills. Files that are

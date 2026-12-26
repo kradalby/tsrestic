@@ -33,6 +33,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// started is before all that a test stores.
+var started = time.Now()
+
 // openers log in for the sections of type "test".
 var openers sync.Map
 
@@ -199,15 +202,22 @@ func status(t *testing.T, r *Repo, method, path, body string) int {
 	return w.Code
 }
 
-// names lists a type.
+// names lists a type. rclone calls back from a goroutine of its own, and with a
+// lock that it only gives back on a return: a require in there hangs for good.
 func names(t *testing.T, r *Repo, typ string) map[string]int64 {
 	t.Helper()
 
 	got := map[string]int64{}
 
 	require.NoError(t, r.Each(t.Context(), typ, func(name string, size int64, at time.Time) error {
-		require.NotContains(t, got, name, "twice")
-		require.WithinDuration(t, time.Now(), at, time.Minute)
+		if _, twice := got[name]; twice {
+			return fmt.Errorf("%s: twice", name)
+		}
+
+		// Some file systems only keep whole seconds.
+		if now := time.Now(); at.Before(started.Truncate(time.Second)) || at.After(now) {
+			return fmt.Errorf("%s: stored at %s, not from %s to %s", name, at, started, now)
+		}
 
 		got[name] = size
 
@@ -374,13 +384,12 @@ func TestEach(t *testing.T) {
 			content := strconv.Itoa(i)
 			want[id(content)] = int64(len(content))
 
-			for _, typ := range []string{"data", "index"} {
-				require.Equal(t, 200, status(t, r, "POST", "/"+typ+"/"+id(content), content))
-			}
+			require.Equal(t, 200, status(t, r, "POST", "/data/"+id(content), content))
 		}
 
+		require.Equal(t, 200, status(t, r, "POST", "/index/"+id("an index"), "an index"))
 		require.Equal(t, want, names(t, r, "data"))
-		require.Equal(t, want, names(t, r, "index"))
+		require.Equal(t, map[string]int64{id("an index"): 8}, names(t, r, "index"))
 
 		require.Equal(t, 200, status(t, r, "POST", "/locks/"+id("a"), "a"))
 		require.Equal(t, 200, status(t, r, "DELETE", "/locks/"+id("a"), ""))

@@ -680,11 +680,17 @@ func TestInitAtOnce(t *testing.T) {
 
 		answer := make(chan int, 1)
 		go func() {
-			//nolint:testifylint // fails the test all the same, by the missing answer
+			defer close(answer)
+
+			//nolint:testifylint // fails the test all the same, as the channel closes
 			answer <- first(s.do(t, http.MethodPost, "/s/missing/config", "config"))
 		}()
 
-		<-reached
+		select {
+		case <-reached:
+		case code := <-answer:
+			t.Fatalf("did not get to the storage: %d", code)
+		}
 
 		for _, path := range []string{"?create=true", "keys/" + id("key"), "config"} {
 			require.Equal(t, 503, first(s.do(t, http.MethodPost, "/s/missing/"+path, "key")), path)
@@ -790,7 +796,9 @@ func TestSlots(t *testing.T) {
 
 	answer := make(chan int, 1)
 	go func() {
-		//nolint:testifylint // fails the test all the same, by the missing answer
+		defer close(answer)
+
+		//nolint:testifylint // fails the test all the same, as the channel closes
 		answer <- s.add(t, "data", "late")
 	}()
 

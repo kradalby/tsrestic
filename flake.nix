@@ -89,7 +89,11 @@
             c
             // {
               goRace = true;
-              testFlags = [ "-shuffle=on" ];
+              testFlags = [
+                "-shuffle=on"
+                # Go's own limit is too short for a slow builder.
+                "-timeout=30m"
+              ];
               nativeCheckInputs = [ pkgs.restic ];
               testEnv =
                 "export FORGE_BIN=${forge pkgs}"

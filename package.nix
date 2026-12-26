@@ -2,8 +2,8 @@
 { lib, buildGoModule }:
 let
   # TODO(gvisor-patches): drop each one when the gVisor in go.mod contains it,
-  # then this list and postConfigure. TS_NETSTACK_ENABLE_RACK in nix/module.nix goes
-  # once Tailscale turns RACK on by default. Progress:
+  # then this list, postConfigure and passthru. TS_NETSTACK_ENABLE_RACK in
+  # nix/module.nix goes once Tailscale turns RACK on by default. Progress:
   # https://github.com/kradalby/tsnixcache/issues/14
   # google/gvisor#15432, for the same loss as 16081, made no difference on top of it.
   gvisorPatches = [
@@ -33,6 +33,8 @@ buildGoModule {
   + lib.concatMapStrings (p: ''
     patch --forward --fuzz=0 -p1 -d vendor/gvisor.dev/gvisor <${p}
   '') gvisorPatches;
+  # Tells nix/module.nix to turn RACK on.
+  passthru.gvisorPatched = true;
   subPackages = [ "cmd/tsrestic" ];
   env.CGO_ENABLED = "0";
   # They need restic, so they are a check of their own.

@@ -102,6 +102,7 @@
           formatting = kn.goFormat c;
           module = import ./nix/tests/module.nix {
             inherit nixpkgs pkgs;
+            inherit (c) package;
             module = self.nixosModules.default;
           };
         }

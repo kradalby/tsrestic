@@ -66,15 +66,56 @@ func (p *pruner) serveLocal(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// answer lets restic read and change the repository.
+// answer lets restic read, and change what the storage did not contradict.
 func (p *pruner) answer(w *counted, r *http.Request, t target) error {
+	if r.Method != http.MethodPost && r.Method != http.MethodDelete {
+		_, err := p.serve(w, r, t)
+
+		if r.Method == http.MethodGet {
+			p.wasRead(w, t, err)
+		}
+
+		return err
+	}
+
+	if err := p.mayChange(r.Context(), r.Method, t); err != nil {
+		return err
+	}
+
 	if t.typ == typLocks && r.Method == http.MethodPost {
 		if err := p.noteLock(t.id); err != nil {
 			return err
 		}
 	}
 
+	if r.Method == http.MethodPost && (t.typ == "data" || t.typ == "index") {
+		p.mu.Lock()
+		p.sent[t.object()] = true
+		p.mu.Unlock()
+	}
+
 	_, err := p.serve(w, r, t)
+
+	if t.typ == "index" {
+		p.indexMu.Lock()
+		p.indexChecked = false
+		p.indexMu.Unlock()
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if err == nil && t.typ == "index" {
+		// Another restic replaces it.
+		delete(p.sent, t.object())
+	}
+
+	switch {
+	case err == nil:
+		delete(p.undeleted, t.object())
+	case r.Method == http.MethodDelete && t.typ != typLocks:
+		p.undeleted[t.object()] = true
+	}
 
 	return err
 }
@@ -145,7 +186,7 @@ func (s *store) removeNotedLocks(ctx context.Context, log *slog.Logger, repo, di
 	}
 
 	if err == nil {
-		err = r.storage.Each(ctx, typLocks, func(name string, _ int64, _ time.Time) error {
+		err = r.each(ctx, typLocks, func(name string, _ int64, _ time.Time) error {
 			if _, ok := listed[name]; ok {
 				listed[name] = true
 			}

@@ -64,6 +64,17 @@ type writes struct {
 	// locks has when a client stored each lock that it did not remove, because a
 	// cloud may leave one out of a list.
 	locks map[string]time.Time
+	// pruneLocks has those of the prune that runs.
+	pruneLocks map[string]bool
+	// known has what the storage has to list, or must not, by type.
+	known map[string]map[objectKey]fact
+	// deleted has the packs that a prune deleted, or could not store. A cloud may
+	// delete later than it says, and the next prune must not take them for good until
+	// then. No client gets to know. There is no limit, because the prune held far more
+	// names.
+	deleted map[objectKey]fact
+	// forgot is set once a name was too much for known.
+	forgot bool
 }
 
 func newStore(conf *config.Store) (*store, error) {
@@ -101,6 +112,8 @@ type repository struct {
 	// local is set for the server itself and for the restic of a prune. They
 	// neither wait for clients nor stop for a hold.
 	local bool
+	// distrust is set once a prune knows every name. It gets what contradicts that.
+	distrust func(error) error
 }
 
 func (s *store) repository(name string, local bool) (*repository, error) {
@@ -125,12 +138,24 @@ func (s *store) writesTo(repo string) *writes {
 			uploads: semaphore.NewWeighted(everyUpload),
 			running: map[string]bool{},
 			locks:   map[string]time.Time{},
+
+			pruneLocks: map[string]bool{},
+			known:      noFacts(),
+			deleted:    map[objectKey]fact{},
 		}
 
 		s.writes[repo] = w
 	}
 
 	return w
+}
+
+// writesOf returns nil if there are none yet.
+func (s *store) writesOf(repo string) *writes {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.writes[repo]
 }
 
 // isHeld says whether a prune has the hold, or is about to get it.
@@ -224,11 +249,15 @@ func (w *writes) roomForLock() error {
 }
 
 // addLock remembers a lock that is stored.
-func (w *writes) addLock(id string, at time.Time) {
+func (w *writes) addLock(id string, at time.Time, ofPrune bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	w.locks[id] = at
+	if ofPrune {
+		w.pruneLocks[id] = true
+	} else {
+		w.locks[id] = at
+	}
 }
 
 // dropLock forgets one, and returns when a client stored it.
@@ -240,6 +269,13 @@ func (w *writes) dropLock(id string) (at time.Time, known bool) {
 	delete(w.locks, id)
 
 	return at, known
+}
+
+func (w *writes) isPruneLock(id string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	return w.pruneLocks[id]
 }
 
 // clientLocks returns the locks that clients did not remove.

@@ -21,6 +21,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -916,7 +917,7 @@ func TestSlotForWork(t *testing.T) {
 
 	old := time.Now().Add(-36 * time.Minute)
 	require.NoError(t, os.Chtimes(lock, old, old))
-	s.store.writesTo("mine").addLock(id("a lock"), old)
+	s.store.writesTo("mine").addLock(id("a lock"), old, false)
 
 	free := make(chan bool, 1)
 
@@ -1087,6 +1088,12 @@ func TestTooLong(t *testing.T) {
 	s.awaitRelease(t)
 	require.Empty(t, s.locks(t))
 	require.Equal(t, before, s.backups(t))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	_, _, err := s.pruner(t).lockTimes(ctx)
+	require.ErrorIs(t, err, context.Canceled)
 }
 
 // TestStorageHangs: a run ends without a change that hangs. Its hold does not, and
@@ -1131,6 +1138,117 @@ func TestStorageHangs(t *testing.T) {
 
 	_, err = s.prune(t)
 	require.NoError(t, err)
+}
+
+// TestUndeleted: restic calls it a success when a pack stays.
+func TestUndeleted(t *testing.T) {
+	s := newPruneSite(t, "disk")
+	s.fill(t, "mine", 0)
+
+	restic, err := exec.LookPath("restic")
+	require.NoError(t, err)
+
+	// In place of restic prune, which would try for a quarter of an hour.
+	at, done := filepath.Join(t.TempDir(), "at"), filepath.Join(t.TempDir(), "done")
+	fakes(t, "restic", fmt.Sprintf(`[ "$1" = prune ] || exec '%s' "$@"
+echo "$RESTIC_REPOSITORY" >'%s.new'; mv '%[2]s.new' '%[2]s'
+until rm '%s' 2>/dev/null; do sleep 0.01; done`, restic, at, done))
+
+	var broken atomic.Bool
+
+	s.intercept(func(w http.ResponseWriter, r *http.Request, next storage) error {
+		if (r.Method == http.MethodDelete || r.Method == http.MethodPost) && strings.HasPrefix(r.URL.Path, "/data/") && broken.Load() {
+			return io.ErrUnexpectedEOF
+		}
+
+		return next.Serve(w, r)
+	})
+
+	for sent, recovers := range map[string]bool{"b": true, "c": false} {
+		running := s.inBackground(t.Context(), t, "mine")
+		require.Eventually(t, func() bool { return os.Rename(at, at+".seen") == nil }, 20*time.Second, 10*time.Millisecond)
+
+		repo, err := os.ReadFile(at + ".seen")
+		require.NoError(t, err)
+
+		socket, _, _ := strings.Cut(strings.TrimPrefix(string(repo), "rest:http+unix://"), ":")
+		client := &http.Client{Transport: &http.Transport{
+			DisableKeepAlives: true,
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return new(net.Dialer).DialContext(ctx, "unix", socket)
+			},
+		}}
+
+		send := func(method, content string) int {
+			req, err := http.NewRequestWithContext(t.Context(), method, "http://x/s/mine/data/"+id(content), strings.NewReader(content))
+			require.NoError(t, err)
+
+			resp, err := client.Do(req)
+			require.NoError(t, err)
+			resp.Body.Close()
+
+			return resp.StatusCode
+		}
+
+		broken.Store(true)
+		require.Equal(t, 502, send(http.MethodDelete, "a"))
+		// restic deletes a pack that it could not store, and stores it again.
+		require.Equal(t, 502, send(http.MethodPost, sent))
+		require.Equal(t, 403, send(http.MethodDelete, sent))
+		broken.Store(false)
+		require.Equal(t, 200, send(http.MethodPost, sent))
+
+		if recovers {
+			require.Equal(t, 200, send(http.MethodDelete, "a"))
+		}
+
+		require.NoError(t, os.WriteFile(done, nil, 0o600))
+
+		err = <-running
+		if recovers {
+			require.NoError(t, err)
+		} else {
+			require.ErrorIs(t, err, prune.ErrFailed)
+			require.Contains(t, s.journal.String(), errDeletes.Error()+": 1 files")
+			require.Zero(t, testutil.ToFloat64(s.metrics.pruned.WithLabelValues("n", "s", "mine")))
+		}
+	}
+}
+
+// TestDeleteNotAsked: a delete that failed ahead of the storage counts as well.
+func TestDeleteNotAsked(t *testing.T) {
+	s := newPruneSite(t, "rclone")
+	s.fill(t, "mine", 0)
+	require.Equal(t, 200, s.add(t, "data", "no pack"))
+
+	var asked, failed atomic.Bool
+
+	s.wrap(func(next storage) storage {
+		return between{next, func(w http.ResponseWriter, r *http.Request, next storage) error {
+			// The look for the config that precedes the delete.
+			if asked.Load() && r.Method == http.MethodHead && failed.CompareAndSwap(false, true) {
+				w.WriteHeader(http.StatusNotFound)
+
+				return nil
+			}
+
+			return next.Serve(w, r)
+		}}
+	})
+	s.wrap(func(next storage) storage {
+		return lists{next, func(ctx context.Context, typ string, visit remote.Visit, next storage) error {
+			// The server lists the index ahead of the first pack that goes.
+			defer asked.Store(typ == "index" && s.step() == "prune" && strings.Contains(string(debug.Stack()), "mayChange"))
+
+			return next.Each(ctx, typ, visit)
+		}}
+	})
+
+	out, err := s.prune(t)
+	require.True(t, failed.Load())
+	require.FileExists(t, s.file("data", id("no pack")))
+	require.ErrorIs(t, err, prune.ErrFailed)
+	require.Contains(t, out, errDeletes.Error())
 }
 
 // TestTooMany: a client cannot fill the memory of the server.
@@ -1301,11 +1419,18 @@ func TestHold(t *testing.T) {
 			require.Equal(t, 200, first(s.do(t, http.MethodDelete, "/s/mine/locks/"+id("x"), "")))
 			require.Equal(t, 200, first(s.do(t, http.MethodGet, "/s/mine/config", "")))
 		}
+		// restic would think that it may begin.
+		noLock := func() {
+			t.Helper()
+			require.Equal(t, 503, first(s.do(t, http.MethodGet, "/s/mine/locks/", "")))
+		}
+
 		// This one leaves before it has the hold.
 		ctx, leave := context.WithCancel(t.Context())
 		waiting := s.inBackground(ctx, t, "mine")
 		require.Eventually(t, func() bool { return s.isClosed() }, 10*time.Second, time.Millisecond)
 		refused()
+		noLock()
 		leave()
 		require.Error(t, <-waiting)
 		require.Eventually(t, func() bool { return !s.isClosed() }, 10*time.Second, time.Millisecond)
@@ -1325,6 +1450,8 @@ func TestHold(t *testing.T) {
 		code, list := s.do(t, http.MethodGet, "/s/mine/locks/", "")
 		require.Equal(t, 200, code)
 		require.Contains(t, list, filepath.Base(s.locks(t)[0]))
+		s.hide(func(typ, _ string) bool { return typ == typLocks })
+		noLock()
 
 		close(proceed)
 		require.NoError(t, <-done)

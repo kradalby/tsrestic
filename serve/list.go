@@ -17,7 +17,7 @@ import (
 func list(ctx context.Context, w io.Writer, r *repository, typ string) error {
 	sep := "["
 
-	if err := r.storage.Each(ctx, typ, func(name string, size int64, _ time.Time) error {
+	if err := r.each(ctx, typ, func(name string, size int64, _ time.Time) error {
 		blob, err := json.Marshal(struct {
 			Name string `json:"name"`
 			Size int64  `json:"size"`
@@ -127,7 +127,7 @@ func (s *store) lastArrival(ctx context.Context, repo string) (time.Time, error)
 		return newest, err
 	}
 
-	err = r.storage.Each(ctx, "snapshots", func(_ string, _ int64, at time.Time) error {
+	err = r.each(ctx, "snapshots", func(_ string, _ int64, at time.Time) error {
 		if at.After(newest) {
 			newest = at
 		}

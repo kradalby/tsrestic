@@ -2,7 +2,9 @@ package serve
 
 import (
 	"bytes"
+	"cmp"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -165,6 +167,77 @@ func TestBackupThenPrune(t *testing.T) {
 			s.isWhole(t, src)
 		})
 	}
+}
+
+// TestBackupMeetsHold: a backup begins during a prune, before that has a lock or
+// while it works. It waits, also if the cloud does not list any lock, and then
+// does not build on what the prune deleted.
+func TestBackupMeetsHold(t *testing.T) {
+	start := newPruneSite(t, "disk")
+	// The first backup has what comes back, and the prune deletes that one.
+	src := bringBack(t, start, start.fill(t, "mine", fiveAges...))
+
+	for _, tt := range []struct {
+		step, path string
+		hidden     bool
+	}{
+		{"", "/snapshots/", false},
+		{"prune", "/index/", false},
+		{"prune", "/index/", true},
+	} {
+		t.Run(fmt.Sprintf("%s, lock is hidden %t", cmp.Or(tt.step, "no lock"), tt.hidden), func(t *testing.T) {
+			if testing.Short() && tt.step == "prune" && !tt.hidden {
+				t.Skip("the hidden one is harder")
+			}
+
+			s := start.copy(t, "rclone")
+
+			if tt.hidden {
+				s.hide(func(typ, _ string) bool { return typ == typLocks })
+			}
+
+			reached, proceed := make(chan struct{}), make(chan struct{})
+			once := sync.OnceFunc(func() { close(reached) })
+
+			s.watch(func(r *http.Request) {
+				if r.URL.Path == tt.path && s.step() == tt.step {
+					once()
+					await(t, proceed)
+				}
+			})
+
+			_, pruned := s.ask(t)
+			<-reached
+
+			out := &lockedBuffer{}
+			backup := s.backupTo(t.Context(), t, s.url, src, out)
+
+			require.Eventually(t, func() bool {
+				return strings.Contains(out.String(), "already locked") ||
+					testutil.ToFloat64(s.metrics.rejects.WithLabelValues("n", "held")) > 0
+			}, 20*time.Second, time.Millisecond)
+			close(proceed)
+
+			require.NoError(t, ends(t, pruned))
+			require.NoError(t, ends(t, backup))
+			require.Len(t, s.snapshots(t), 3)
+			s.isWhole(t, src)
+		})
+	}
+}
+
+// bringBack returns a directory with src and what only its first backup in s has.
+func bringBack(t *testing.T, s *pruneSite, src string) string {
+	t.Helper()
+
+	restored := t.TempDir()
+	s.must(t, "mine", "restore", s.snapshots(t)[0], "--target", restored)
+
+	dir := t.TempDir()
+	require.NoError(t, os.CopyFS(dir, os.DirFS(src)))
+	require.NoError(t, os.Rename(filepath.Join(restored, src, "changes"), filepath.Join(dir, "back")))
+
+	return dir
 }
 
 // TestBackupRetries: a backup that begins as the last restic is done meets the

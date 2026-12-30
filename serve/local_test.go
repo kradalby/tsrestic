@@ -28,7 +28,7 @@ func (s *site) pruner(t *testing.T) *pruner {
 	repo, err := s.store.repository("mine", true)
 	require.NoError(t, err)
 
-	return &pruner{repository: repo, target: target{store: "s", repo: "mine"}, out: io.Discard, log: s.log, lockDir: t.TempDir()}
+	return &pruner{repository: repo, target: target{store: "s", repo: "mine"}, out: io.Discard, log: s.log, lockDir: t.TempDir(), unread: map[string]bool{}, undeleted: map[string]bool{}, sent: map[string]bool{}, end: func(error) {}}
 }
 
 // newLocal serves what restic gets to see during a prune, on an address that the
@@ -83,7 +83,7 @@ func TestLocalAccess(t *testing.T) {
 				want["POST "+typ+"/id"] = 200 // a retry
 			}
 
-			if typ != "keys" {
+			if typ != "keys" && typ != "data" { // no prune deletes a pack that it sent
 				want["DELETE "+typ+"/id"] = 200
 				want["DELETE "+typ+"/new"] = 200
 			}
@@ -490,7 +490,7 @@ func TestNotedLock(t *testing.T) {
 // arrivals returns when the storage got each object, as a list says.
 func arrivals(ctx context.Context, p *pruner, typ string) (map[string]time.Time, error) {
 	times := map[string]time.Time{}
-	err := p.storage.Each(ctx, typ, func(name string, _ int64, at time.Time) error {
+	err := p.each(ctx, typ, func(name string, _ int64, at time.Time) error {
 		times[name] = at
 
 		return nil

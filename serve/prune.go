@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -33,6 +34,7 @@ var (
 	errTooMany = errors.New("too much to read")
 	// errDraining means that the hold outlasts the run.
 	errDraining = errors.New("the storage is still busy with a change")
+	errDeletes  = errors.New("the storage did not delete everything")
 )
 
 const (
@@ -79,6 +81,27 @@ type pruner struct {
 	// out goes to the client.
 	out io.Writer
 	log *slog.Logger
+
+	// end stops the run.
+	end context.CancelCauseFunc
+
+	mu sync.Mutex
+	// unread has each object of which the last read by restic failed.
+	unread map[string]bool
+	// undeleted has each object of which the last delete by restic failed.
+	undeleted map[string]bool
+	// sent has each pack that restic sent, and each index until it is stored.
+	sent map[string]bool
+	// returned has what the first list had, and no good run before.
+	returned []returned
+	// whole says that all went well up to the last list.
+	whole bool
+	// wrong is the first answer of the storage that contradicts what is known.
+	wrong error
+
+	indexMu sync.Mutex
+	// indexChecked says that the storage has listed the index as it is now.
+	indexChecked bool
 }
 
 // prune runs the prune that is configured for a repository, with the password
@@ -148,7 +171,7 @@ func (n *node) prune(w *counted, r *http.Request, st *store, t target, caller st
 	out := &stream{w: w, conn: http.NewResponseController(w.ResponseWriter), gone: func() { end(errGone) }}
 	p := &pruner{
 		repository: repo, target: t, conf: conf, password: password, slot: n.pruneSlot, out: out,
-		log: n.log.With("repo", t.name()), lockDir: filepath.Join(n.lockDir, t.store, t.repo),
+		log: n.log.With("repo", t.name()), lockDir: filepath.Join(n.lockDir, t.store, t.repo), unread: map[string]bool{}, undeleted: map[string]bool{}, sent: map[string]bool{},
 	}
 
 	p.log.Info("prune asked for", "caller", caller)
@@ -206,6 +229,9 @@ func (p *pruner) run(ctx context.Context) (err error) {
 	ctx, cancel := context.WithTimeoutCause(ctx, runTime, errTooLong)
 	defer cancel()
 
+	ctx, p.end = context.WithCancelCause(ctx)
+	defer p.end(nil)
+
 	// Those of an earlier run, or this one would wait until they are dead.
 	p.removeNotedLocks(ctx, p.log, p.name, p.lockDir)
 
@@ -217,6 +243,10 @@ func (p *pruner) run(ctx context.Context) (err error) {
 	closeSocket := func() {}
 	defer func() { err = errors.Join(err, p.endHold(ctx, closeSocket)) }()
 
+	if err := p.takeInventory(ctx); err != nil {
+		return err
+	}
+
 	socket, stop, err := p.listen(ctx)
 	if err != nil {
 		return err
@@ -224,14 +254,22 @@ func (p *pruner) run(ctx context.Context) (err error) {
 
 	closeSocket = stop
 
-	return p.work(ctx, socket)
+	if err := p.work(ctx, socket); err != nil {
+		return err
+	}
+
+	// restic deletes packs last, and nobody has looked since.
+	err = p.each(ctx, "data", func(string, int64, time.Time) error { return nil })
+	p.whole = err == nil
+
+	return err
 }
 
 // endHold lets clients add again once no change of this run is on its way to the
 // storage. It returns ahead of that if the storage hangs, because the slot is
 // for other repositories too.
 func (p *pruner) endHold(ctx context.Context, closeSocket func()) error {
-	drained := make(chan struct{})
+	drained := make(chan error, 1)
 
 	go func() {
 		closeSocket()
@@ -241,15 +279,17 @@ func (p *pruner) endHold(ctx context.Context, closeSocket func()) error {
 			p.removeNotedLocks(context.WithoutCancel(ctx), p.log, p.name, p.lockDir)
 		}
 
+		err := p.endInventory()
+
 		p.writesTo(p.name).uploads.Release(everyUpload)
 		p.log.Info("hold ended")
 
-		close(drained)
+		drained <- err
 	}()
 
 	select {
-	case <-drained:
-		return nil
+	case err := <-drained:
+		return err
 	case <-time.After(drainTime):
 		return errDraining
 	}
@@ -353,7 +393,32 @@ func (p *pruner) work(ctx context.Context, socket string) error {
 
 	// Not forget --prune, which leaves the rest of a killed run if there is
 	// nothing to forget.
-	return p.restic(ctx, socket, p.out, "prune", retryLock)
+	if err := p.restic(ctx, socket, p.out, "prune", retryLock); err != nil {
+		return err
+	}
+
+	return p.deleteAgain(ctx)
+}
+
+// deleteAgain deletes the packs that are still there although an earlier run
+// deleted them, or could not store them. restic did not get to see them, so its
+// check has shown that no backup needs one, and its new index has none.
+func (p *pruner) deleteAgain(ctx context.Context) error {
+	for _, r := range p.returned {
+		if r.typ != "data" {
+			continue
+		}
+
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+
+		if err := p.removeObject(ctx, r.typ, r.name); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 // removeCheckCaches removes what a killed restic check left. The slot makes sure
@@ -435,7 +500,7 @@ func (p *pruner) lockTimes(ctx context.Context) (live int, dead map[string]time.
 		return nil
 	}
 
-	if err := p.storage.Each(ctx, typLocks, look); err != nil {
+	if err := p.each(ctx, typLocks, look); err != nil {
 		// Else it says no more than that something was canceled.
 		return 0, nil, fmt.Errorf("looking for locks: %w", cmp.Or(context.Cause(ctx), err))
 	}

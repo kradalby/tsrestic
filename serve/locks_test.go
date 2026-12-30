@@ -84,7 +84,7 @@ func TestHiddenLock(t *testing.T) {
 
 	// The client is gone for long.
 	w := s.store.writesTo("mine")
-	w.addLock(id("a lock"), time.Now().Add(-36*time.Minute))
+	w.addLock(id("a lock"), time.Now().Add(-36*time.Minute), false)
 	live(0)
 	require.Empty(t, w.locks)
 

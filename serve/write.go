@@ -67,14 +67,23 @@ func (r *repository) upload(req *http.Request, t target) (added int64, err error
 		}
 	}
 
+	asked := false
+
 	defer func() {
 		if err == nil {
 			// If the disk went away meanwhile, this is on the one below.
 			err = r.checkMounted()
 		}
 
-		if err == nil && t.typ == typLocks && !r.local {
-			w.addLock(t.id, time.Now())
+		switch {
+		case err != nil:
+			if asked {
+				w.doubt(t, r.local)
+			}
+		case t.typ == typLocks:
+			w.addLock(t.id, time.Now(), r.local)
+		default:
+			w.note(t.typ, t.id, there, r.local)
 		}
 	}()
 
@@ -89,6 +98,11 @@ func (r *repository) upload(req *http.Request, t target) (added int64, err error
 		return 0, r.create(ctx, t)
 	}
 
+	if f, _ := w.fact(t.typ, t.id); f == gone && r.distrust != nil {
+		// What is there, or comes now, may still go by the delete.
+		return 0, fmt.Errorf("%w: this run deleted it", errBusy)
+	}
+
 	switch have, err := r.stat(ctx, t); {
 	case err != nil:
 		return 0, err
@@ -98,11 +112,17 @@ func (r *repository) upload(req *http.Request, t target) (added int64, err error
 		return 0, errExists
 	}
 
+	if err := r.mayStore(ctx, t); err != nil {
+		return 0, err
+	}
+
 	b := &body{r: req.Body, left: size}
 	out := t.request(http.MethodPost).WithContext(ctx)
 	out.Body, out.ContentLength = io.NopCloser(b), size
 
 	var res result
+
+	asked = true
 
 	err = r.storage.Serve(&res, out)
 	if err != nil || b.err != nil || b.left != 0 || res.status() != http.StatusOK {
@@ -140,10 +160,39 @@ func (r *repository) mayWrite(ctx context.Context, t target) error {
 	}
 }
 
+// mayStore is the last look ahead of a new object.
+func (r *repository) mayStore(ctx context.Context, t target) error {
+	if t.isInit() && r.root == "" {
+		// Any look for a config may have been wrong.
+		return r.isUnused(ctx)
+	}
+
+	return nil
+}
+
+// isUnused returns an error if anything says that somebody uses the repository. A
+// cloud would replace a config that it did not find a moment ago, and with it the
+// key to all backups.
+func (r *repository) isUnused(ctx context.Context) error {
+	w := r.writesTo(r.name)
+
+	for _, typ := range []string{"snapshots", "index", "data"} {
+		if w.count(typ, there, seen, leaving, gone) > 0 {
+			return errInUse
+		}
+
+		if err := r.each(ctx, typ, func(string, int64, time.Time) error { return errInUse }); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
 // create makes the directories of a repository. A cloud needs none.
 func (r *repository) create(ctx context.Context, t target) error {
 	if r.root == "" {
-		return nil
+		return r.isUnused(ctx)
 	}
 
 	var res result
@@ -200,7 +249,7 @@ func (r *repository) remove(ctx context.Context, t target) (err error) {
 		if at, known := w.dropLock(t.id); known {
 			defer func() {
 				if err != nil {
-					w.addLock(t.id, at)
+					w.addLock(t.id, at, false)
 				}
 			}()
 		}
@@ -213,14 +262,23 @@ func (r *repository) remove(ctx context.Context, t target) (err error) {
 		return err
 	}
 
+	before := w.note(t.typ, t.id, leaving, r.local)
+
 	var res result
 	if err := r.storage.Serve(&res, t.request(http.MethodDelete).WithContext(ctx)); err != nil {
 		return fmt.Errorf("%w: delete: %w", errBackend, err)
 	}
 
-	if code := res.status(); code != http.StatusOK && code != http.StatusNotFound {
+	switch code := res.status(); {
+	case code != http.StatusOK && code != http.StatusNotFound:
 		return fmt.Errorf("%w: delete answered %d", errBackend, code)
+	case code == http.StatusNotFound && before == there && r.distrust != nil:
+		// It is lost, or the answer is wrong: the lists of the next prune settle
+		// that. Without before it is a retry.
+		return r.distrust(fmt.Errorf("%w: %s/%s is missing", errChanged, t.typ, t.id))
 	}
+
+	w.note(t.typ, t.id, gone, r.local)
 
 	return nil
 }
@@ -399,6 +457,8 @@ var (
 	errNoRepo   = &refusal{http.StatusNotFound, "rule", "no such repository"}
 	// Not a 404, of which restic says that the object does not exist.
 	errNoConfig   = &refusal{http.StatusForbidden, "rule", "repository has no config: init comes first"}
+	errInUse      = &refusal{http.StatusForbidden, "rule", "the config of a repository in use is missing: a person has to look"}
+	errSent       = &refusal{http.StatusForbidden, "rule", "restic does not delete what it sends again"}
 	errBrowser    = &refusal{http.StatusForbidden, "rule", "not for web pages"}
 	errListV1     = &refusal{http.StatusBadRequest, "rule", "only version 2 of the list API"}
 	errExists     = &refusal{http.StatusForbidden, "rule", "object exists"}

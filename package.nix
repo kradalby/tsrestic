@@ -7,6 +7,7 @@ let
   # google/gvisor#15432, for the same loss as 16081, made no difference on top of it.
   gvisorPatches = [
     ./nix/patches/gvisor-16081.patch
+    ./nix/patches/gvisor-17684.patch
   ];
 in
 buildGoModule {

@@ -174,6 +174,15 @@ func eachBackendSlow(t *testing.T, f func(t *testing.T, backend string)) {
 
 // TestMain gives rclone a configuration, which it has one of per process.
 func TestMain(m *testing.M) {
+	if store := os.Getenv(childEnv); store != "" {
+		if err := pruneChild(store); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+
+		os.Exit(0)
+	}
+
 	dir, err := os.MkdirTemp("", "serve")
 	if err != nil {
 		panic(err)

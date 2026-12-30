@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"slices"
 	"time"
 
@@ -58,6 +59,7 @@ func (s *Server) watchArrivals(ctx context.Context, tailnet, store string) {
 	var repos []string
 
 	for {
+		s.stores[tailnet][store].removeLeftLocks(ctx, s.log.With("tailnet", tailnet, "store", store), filepath.Join(s.lockDir(tailnet), store))
 		repos = s.readArrivals(ctx, tailnet, store, repos)
 
 		select {

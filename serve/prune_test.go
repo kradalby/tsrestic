@@ -30,6 +30,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -109,7 +110,7 @@ func newPruneSite(t *testing.T, backend string) *pruneSite {
 
 	h := &node{
 		name: "n", conf: s.conf.Tailnets["n"], stores: s.stores["n"], tailnet: s.tailnet, metrics: s.metrics,
-		pruneSlot: s.pruneSlot, stop: s.stop, log: log,
+		lockDir: s.lockDir("n"), pruneSlot: s.pruneSlot, stop: s.stop, log: log,
 	}
 
 	srv := httptest.NewUnstartedServer(nil)
@@ -1165,7 +1166,7 @@ func TestOOMScore(t *testing.T) {
 	}
 
 	s := newPruneSite(t, "disk")
-	s.fill(t, "mine", fiveAges...)
+	src := s.fill(t, "mine", fiveAges...)
 
 	var (
 		once  sync.Once
@@ -1192,6 +1193,30 @@ func TestOOMScore(t *testing.T) {
 	require.Contains(t, out, "restic check: signal: killed")
 	require.Equal(t, "1000\n", score.Load())
 	require.Equal(t, before, s.backups(t))
+	require.Empty(t, s.locks(t), "it keeps every client out")
+	require.NoError(t, ends(t, s.backup(t.Context(), t, s.url, src)))
+
+	// What it had in its cache goes too, and only that.
+	cache := os.Getenv("RESTIC_CACHE_DIR")
+	left := func() []string {
+		entries, err := os.ReadDir(cache)
+		require.NoError(t, err)
+
+		names := []string{}
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+
+		return names
+	}
+	of := func(name string) bool { return strings.HasPrefix(name, "restic-check-cache-") }
+	require.NoError(t, os.Mkdir(filepath.Join(cache, "other"), 0o700))
+	was := left()
+	require.True(t, slices.ContainsFunc(was, of))
+
+	_, err = s.prune(t)
+	require.NoError(t, err)
+	require.Equal(t, slices.DeleteFunc(was, of), left())
 }
 
 // keeper is a body that keeps the memory it was read into.
@@ -1483,6 +1508,154 @@ func (s *pruneSite) pid() (int, error) {
 	}
 
 	return pid, nil
+}
+
+// childEnv makes the test binary a server that prunes "mine" in this store, for
+// TestKill to kill.
+const childEnv = "PRUNE_TEST_STORE"
+
+// pruneChild kills itself and restic ahead of the nth write, or says how many
+// there were.
+func pruneChild(store string) error {
+	kill, err := strconv.ParseInt(os.Getenv("PRUNE_TEST_KILL"), 10, 64)
+	if err != nil {
+		return err
+	}
+
+	s, err := New(&config.Config{StateDir: os.Getenv("PRUNE_TEST_STATE"), Tailnets: map[string]*config.Tailnet{"n": {
+		Cap: testCap, Stores: map[string]*config.Store{"s": {Path: store, Prune: map[string]*config.Prune{"mine": {Keep: []string{keepTwo}}}}},
+	}}}, prometheus.NewRegistry(), slog.New(slog.NewTextHandler(os.Stderr, nil)))
+	if err != nil {
+		return err
+	}
+
+	var writes atomic.Int64
+
+	restics := &pruneSite{restics: os.Getenv("PRUNE_TEST_RESTICS")}
+	st := s.stores["n"]["s"]
+	open := st.open
+	st.open = func(repo string, appendOnly bool) (storage, error) {
+		next, err := open(repo, appendOnly)
+
+		return watched{next, func(r *http.Request) {
+			if r.Method != http.MethodPost && r.Method != http.MethodDelete || writes.Add(1) != kill {
+				return
+			}
+
+			if err := restics.kill(); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+
+			syscall.Kill(os.Getpid(), syscall.SIGKILL)
+			select {}
+		}}, err
+	}
+
+	tn := &tailnet{}
+	tn.grant(`{"action":["prune"],"repo":["s/mine"]}`)
+
+	h, err := s.Node("n", tn)
+	if err != nil {
+		return err
+	}
+
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	err = prune.Ask(context.Background(), srv.URL+"/s/mine", []byte("geheim"), os.Stderr)
+	fmt.Println(writes.Load())
+
+	return err
+}
+
+// TestKill kills the server with all it started ahead of each write to the
+// repository. What a rule keeps is whole at once, and the next run goes through.
+func TestKill(t *testing.T) {
+	start := newPruneSite(t, "disk")
+	start.fill(t, "mine", fiveAges...)
+
+	keep := start.snapshots(t)[3:]
+
+	// kill returns the site, the number of writes that the prune got to, and
+	// whether it was killed at the nth.
+	kill := func(t *testing.T, n int64) (*pruneSite, int64, bool) {
+		t.Helper()
+
+		s := start.copy(t, "disk")
+
+		cmd := exec.CommandContext(t.Context(), os.Args[0])
+		cmd.Env = append(
+			os.Environ(), childEnv+"="+filepath.Join(s.root, "s"), "PRUNE_TEST_RESTICS="+s.restics,
+			"PRUNE_TEST_STATE="+s.conf.StateDir,
+			fmt.Sprintf("PRUNE_TEST_KILL=%d", n), "RUNTIME_DIRECTORY="+runDir(t),
+		)
+		cmd.Stderr = t.Output()
+
+		out, err := cmd.Output()
+		if err != nil {
+			require.Equal(t, syscall.SIGKILL, cmd.ProcessState.Sys().(syscall.WaitStatus).Signal())
+
+			return s, 0, true
+		}
+
+		writes, err := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
+		require.NoError(t, err)
+
+		return s, writes, false
+	}
+
+	s, writes, killed := kill(t, 0)
+	require.False(t, killed)
+	require.ElementsMatch(t, keep, s.snapshots(t))
+
+	at := []int64{writes / 2, writes - 1}
+	if !testing.Short() {
+		at = nil
+		for n := range writes {
+			at = append(at, n+1)
+		}
+	}
+
+	for _, n := range at {
+		t.Run(strconv.FormatInt(n, 10), func(t *testing.T) {
+			s, _, killed := kill(t, n)
+			if !killed {
+				// How restic packs is up to chance.
+				require.Greater(t, n, writes-3)
+				t.Skip("it was done before")
+			}
+
+			require.Subset(t, s.snapshots(t), keep)
+			s.must(t, "mine", "check", "--read-data", "--no-lock")
+
+			next, err := New(s.conf, prometheus.NewRegistry(), s.log)
+			require.NoError(t, err)
+
+			var watcher sync.WaitGroup
+
+			ctx, stop := context.WithCancel(t.Context())
+			watcher.Go(func() { next.watchArrivals(ctx, "n", "s") })
+
+			free := assert.Eventually(t, func() bool { return len(s.locks(t)) == 0 }, 20*time.Second, time.Millisecond, "it keeps every client out")
+
+			stop()
+			watcher.Wait()
+			require.True(t, free)
+
+			h, err := next.Node("n", s.tailnet)
+			require.NoError(t, err)
+
+			srv := httptest.NewServer(h)
+			defer srv.Close()
+
+			s.url = srv.URL
+			_, err = s.prune(t)
+			require.NoError(t, err)
+			require.ElementsMatch(t, keep, s.snapshots(t))
+			s.must(t, "mine", "check", "--read-data")
+		})
+	}
 }
 
 // TestForgedIndex: a client adds packs, and an index that says they hold what the

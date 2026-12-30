@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
@@ -38,6 +39,8 @@ const (
 	// lockAge is more than the 30 minutes after which restic gives up a lock
 	// that it could not refresh.
 	lockAge = 35 * time.Minute
+	// noteAge is more than a write to a cloud can be late.
+	noteAge = 24 * time.Hour
 	// retryLock is for a cloud that still lists a lock which is gone.
 	retryLock = "--retry-lock=30m"
 	// interruptTime is what restic gets to remove its lock.
@@ -71,6 +74,8 @@ type pruner struct {
 	// slot is for one run at a time, because restic needs memory by the size of
 	// the repository.
 	slot *semaphore.Weighted
+	// lockDir has a file for each lock of restic.
+	lockDir string
 	// out goes to the client.
 	out io.Writer
 	log *slog.Logger
@@ -143,7 +148,7 @@ func (n *node) prune(w *counted, r *http.Request, st *store, t target, caller st
 	out := &stream{w: w, conn: http.NewResponseController(w.ResponseWriter), gone: func() { end(errGone) }}
 	p := &pruner{
 		repository: repo, target: t, conf: conf, password: password, slot: n.pruneSlot, out: out,
-		log: n.log.With("repo", t.name()),
+		log: n.log.With("repo", t.name()), lockDir: filepath.Join(n.lockDir, t.store, t.repo),
 	}
 
 	p.log.Info("prune asked for", "caller", caller)
@@ -201,13 +206,16 @@ func (p *pruner) run(ctx context.Context) (err error) {
 	ctx, cancel := context.WithTimeoutCause(ctx, runTime, errTooLong)
 	defer cancel()
 
+	// Those of an earlier run, or this one would wait until they are dead.
+	p.removeNotedLocks(ctx, p.log, p.name, p.lockDir)
+
 	if err := p.takeHold(ctx); err != nil {
 		return err
 	}
 	defer p.slot.Release(1)
 
 	closeSocket := func() {}
-	defer func() { err = errors.Join(err, p.endHold(closeSocket)) }()
+	defer func() { err = errors.Join(err, p.endHold(ctx, closeSocket)) }()
 
 	socket, stop, err := p.listen(ctx)
 	if err != nil {
@@ -222,11 +230,16 @@ func (p *pruner) run(ctx context.Context) (err error) {
 // endHold lets clients add again once no change of this run is on its way to the
 // storage. It returns ahead of that if the storage hangs, because the slot is
 // for other repositories too.
-func (p *pruner) endHold(closeSocket func()) error {
+func (p *pruner) endHold(ctx context.Context, closeSocket func()) error {
 	drained := make(chan struct{})
 
 	go func() {
 		closeSocket()
+
+		// They would keep every client out. At a stop the next start does it.
+		if !errors.Is(context.Cause(ctx), errStopping) {
+			p.removeNotedLocks(context.WithoutCancel(ctx), p.log, p.name, p.lockDir)
+		}
 
 		p.writesTo(p.name).uploads.Release(everyUpload)
 		p.log.Info("hold ended")
@@ -319,6 +332,8 @@ func (p *pruner) tryHold(ctx context.Context, atMost time.Duration) (taken bool,
 
 // work is what restic does.
 func (p *pruner) work(ctx context.Context, socket string) error {
+	p.removeCheckCaches()
+
 	for _, args := range [][]string{
 		// The index may be a client's lie about where the data is.
 		{"repair", "index", "--read-all-packs", retryLock},
@@ -339,6 +354,30 @@ func (p *pruner) work(ctx context.Context, socket string) error {
 	// Not forget --prune, which leaves the rest of a killed run if there is
 	// nothing to forget.
 	return p.restic(ctx, socket, p.out, "prune", retryLock)
+}
+
+// removeCheckCaches removes what a killed restic check left. The slot makes sure
+// that no other one runs.
+func (p *pruner) removeCheckCaches() {
+	cache := os.Getenv("RESTIC_CACHE_DIR")
+	if cache == "" {
+		return
+	}
+
+	entries, err := os.ReadDir(cache)
+	if errors.Is(err, os.ErrNotExist) {
+		return
+	}
+
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "restic-check-cache-") {
+			err = errors.Join(err, os.RemoveAll(filepath.Join(cache, e.Name())))
+		}
+	}
+
+	if err != nil {
+		p.log.Warn("the cache of a killed restic check is left", "err", err)
+	}
 }
 
 // waitForClients returns when there is no lock.

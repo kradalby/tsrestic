@@ -41,6 +41,8 @@ type node struct {
 	tailnet tsauth.Tailnet
 	ops     http.Handler // nil unless the node has ops
 	metrics *metrics
+	// lockDir has a directory for each store.
+	lockDir string
 	// pruneSlot and stop are those of the Server.
 	pruneSlot *semaphore.Weighted
 	stop      <-chan struct{}
@@ -57,6 +59,7 @@ func (s *Server) Node(name string, tailnet tsauth.Tailnet) (http.Handler, error)
 		stores:    s.stores[name],
 		tailnet:   tailnet,
 		metrics:   s.metrics,
+		lockDir:   s.lockDir(name),
 		pruneSlot: s.pruneSlot,
 		stop:      s.stop,
 		log:       s.log.With("tailnet", name),

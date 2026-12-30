@@ -1,18 +1,23 @@
 package serve
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
 
@@ -23,7 +28,7 @@ func (s *site) pruner(t *testing.T) *pruner {
 	repo, err := s.store.repository("mine", true)
 	require.NoError(t, err)
 
-	return &pruner{repository: repo, target: target{store: "s", repo: "mine"}, out: io.Discard, log: s.log}
+	return &pruner{repository: repo, target: target{store: "s", repo: "mine"}, out: io.Discard, log: s.log, lockDir: t.TempDir()}
 }
 
 // newLocal serves what restic gets to see during a prune, on an address that the
@@ -270,6 +275,216 @@ func TestLocalCloses(t *testing.T) {
 	left, err := os.ReadDir(run)
 	require.NoError(t, err)
 	require.Empty(t, left)
+}
+
+// TestLeftLocks: the server removes the lock of a prune that was killed, once the
+// storage is there. It leaves those of clients, and of a prune that runs.
+func TestLeftLocks(t *testing.T) {
+	s := newSite(t, "disk")
+	dir := filepath.Join(s.lockDir("n"), "s")
+	p := s.pruner(t)
+	p.lockDir = filepath.Join(dir, "mine")
+
+	local := httptest.NewServer(http.HandlerFunc(p.serveLocal))
+	t.Cleanup(local.Close)
+
+	require.Equal(t, 200, (&site{url: local.URL}).add(t, "locks", "left"))
+	require.Equal(t, 200, s.add(t, "locks", "of a client"))
+
+	next, err := New(s.conf, prometheus.NewRegistry(), s.log)
+	require.NoError(t, err)
+
+	st := next.stores["n"]["s"]
+	disk := filepath.Join(s.root, "s", marker)
+	w := st.writesTo("mine")
+
+	for name, blocked := range map[string]struct{ from, until func() }{
+		"a prune runs": {w.pruning.Lock, w.pruning.Unlock},
+		"its hold is left": {
+			func() { require.True(t, w.uploads.TryAcquire(everyUpload)) },
+			func() { w.uploads.Release(everyUpload) },
+		},
+		"no storage": {
+			func() { require.NoError(t, os.Remove(disk)) },
+			func() { require.NoError(t, os.WriteFile(disk, nil, 0o600)) },
+		},
+	} {
+		blocked.from()
+		st.removeLeftLocks(t.Context(), s.log, dir)
+		blocked.until()
+		require.FileExists(t, s.file("locks", id("left")), name)
+	}
+
+	for _, noted := range []int{1, 1, 0} {
+		if noted == 0 {
+			ageNotes(t, p.lockDir)
+		}
+
+		st.removeLeftLocks(t.Context(), s.log, dir)
+		require.NoFileExists(t, s.file("locks", id("left")))
+		require.FileExists(t, s.file("locks", id("of a client")))
+
+		notes, err := os.ReadDir(p.lockDir)
+		require.NoError(t, err)
+		require.Len(t, notes, noted)
+	}
+}
+
+// ageNotes makes the notes of locks in dir old enough to go.
+func ageNotes(t *testing.T, dir string) {
+	t.Helper()
+
+	notes, err := filepath.Glob(filepath.Join(dir, "*"))
+	require.NoError(t, err)
+	require.NotEmpty(t, notes)
+
+	old := time.Now().Add(-noteAge)
+	for _, note := range notes {
+		require.NoError(t, os.Chtimes(note, old, old))
+	}
+}
+
+// TestLateLock: the storage stores a lock of a prune once restic has sent it again,
+// and deleted it. Backups work again after the next look for such locks.
+func TestLateLock(t *testing.T) {
+	s := newPruneSite(t, "rclone")
+	src := s.fill(t, "mine", 0)
+
+	var held atomic.Pointer[http.Request]
+
+	s.intercept(func(w http.ResponseWriter, r *http.Request, next storage) error {
+		if held.Load() == nil && r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/locks/") && s.step() == "prune" {
+			content, err := io.ReadAll(r.Body)
+			late := r.Clone(context.WithoutCancel(r.Context()))
+			late.Body = io.NopCloser(bytes.NewReader(content))
+			held.Store(late)
+
+			return errors.Join(err, context.DeadlineExceeded)
+		}
+
+		return next.Serve(w, r)
+	})
+
+	_, err := s.prune(t)
+	require.NoError(t, err)
+	require.Empty(t, s.locks(t))
+
+	st, err := s.store.open("mine", false)
+	require.NoError(t, err)
+	require.NoError(t, st.Serve(&result{}, held.Load()))
+	require.Len(t, s.locks(t), 1)
+
+	repo := "rest:" + s.url + "/s/mine/"
+	out, err := runRestic(t, repo, "backup", src)
+	require.Error(t, err)
+	require.Contains(t, out, "already locked exclusively")
+
+	s.store.removeLeftLocks(t.Context(), s.log, filepath.Join(s.lockDir("n"), "s"))
+	require.Empty(t, s.locks(t))
+
+	_, err = runRestic(t, repo, "backup", src)
+	require.NoError(t, err)
+}
+
+// TestFalseUnlock: the storage says that a lock of a prune is gone, and it is not.
+// It would keep every client out until the next prune.
+func TestFalseUnlock(t *testing.T) {
+	start := newPruneSite(t, "disk")
+	start.fill(t, "mine", 0)
+
+	for _, code := range []int{http.StatusOK, http.StatusNotFound} {
+		t.Run(strconv.Itoa(code), func(t *testing.T) {
+			s := start.copy(t, "rclone")
+
+			var lies atomic.Int64
+
+			s.intercept(func(w http.ResponseWriter, r *http.Request, next storage) error {
+				if s.step() == "prune" && r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/locks/") && lies.Add(-1) >= 0 {
+					w.WriteHeader(code)
+
+					return nil
+				}
+
+				return next.Serve(w, r)
+			})
+
+			lies.Store(1)
+
+			_, err := s.prune(t)
+			require.NoError(t, err)
+			require.Empty(t, s.locks(t))
+
+			// The second time it lies to the server too, which looks again later.
+			lies.Store(2)
+
+			_, err = s.prune(t)
+			require.NoError(t, err)
+			require.Len(t, s.locks(t), 1)
+
+			dir := filepath.Join(s.lockDir("n"), "s")
+			ageNotes(t, filepath.Join(dir, "mine"))
+
+			for _, noted := range []int{1, 0} {
+				s.store.removeLeftLocks(t.Context(), s.log, dir)
+				require.Empty(t, s.locks(t))
+
+				notes, err := os.ReadDir(filepath.Join(dir, "mine"))
+				require.NoError(t, err)
+				require.Len(t, notes, noted)
+			}
+		})
+	}
+}
+
+// TestLeftLocksStop: the server begins no other delete once it stops.
+func TestLeftLocksStop(t *testing.T) {
+	s := newSite(t, "disk")
+	dir := filepath.Join(s.lockDir("n"), "s")
+	p := s.pruner(t)
+	p.lockDir = filepath.Join(dir, "mine")
+
+	for _, name := range []string{"a", "b"} {
+		require.NoError(t, p.noteLock(id(name)))
+		require.NoError(t, os.WriteFile(s.file("locks", id(name)), []byte(name), 0o600))
+	}
+
+	ctx, stop := context.WithCancel(t.Context())
+
+	var deletes atomic.Int64
+
+	s.intercept(func(w http.ResponseWriter, r *http.Request, next storage) error {
+		if r.Method == http.MethodDelete {
+			deletes.Add(1)
+			stop()
+		}
+
+		return next.Serve(w, r)
+	})
+
+	s.store.removeLeftLocks(ctx, s.log, dir)
+	require.EqualValues(t, 1, deletes.Load())
+
+	notes, err := os.ReadDir(p.lockDir)
+	require.NoError(t, err)
+	require.Len(t, notes, 2)
+}
+
+// TestNotedLock: a prune does not wait for the lock of one that was killed.
+func TestNotedLock(t *testing.T) {
+	s := newPruneSite(t, "disk")
+	s.fill(t, "mine", 0)
+	SetPollForTesting(t, 10*time.Millisecond, 100*time.Millisecond)
+
+	dir := filepath.Join(s.lockDir("n"), "s", "mine")
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+
+	for _, file := range []string{filepath.Join(dir, id("a lock")), s.file("locks", id("a lock"))} {
+		require.NoError(t, os.WriteFile(file, []byte("a lock"), 0o600))
+	}
+
+	_, err := s.prune(t)
+	require.NoError(t, err)
+	require.Empty(t, s.locks(t))
 }
 
 // arrivals returns when the storage got each object, as a list says.

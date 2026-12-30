@@ -73,6 +73,11 @@ func New(conf *config.Config, reg *prometheus.Registry, log *slog.Logger) (*Serv
 	return s, nil
 }
 
+// lockDir is where the prunes in a tailnet note their locks.
+func (s *Server) lockDir(tailnet string) string {
+	return filepath.Join(s.conf.StateDir, "locks", tailnet)
+}
+
 // Run joins the tailnets and serves until ctx ends or a listener fails.
 func (s *Server) Run(ctx context.Context) error {
 	g, ctx := errgroup.WithContext(ctx)

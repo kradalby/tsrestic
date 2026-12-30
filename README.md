@@ -268,6 +268,10 @@ A person must remove these from the storage itself, and then restart the server:
   not trust the clients, give that directory a file system or a quota of its own.
 - `restic` runs with the rights of the server, on data that clients made. Its socket opens one
   repository, but a bug in `restic` could give a client all of them.
+- Only the Nix package has the gVisor patches without which a restore crawls where packets
+  get lost or arrive out of order. They need `TS_NETSTACK_ENABLE_RACK=true`, which the module
+  sets for it. Never set that for another build: a restore then crawls or hangs after packet
+  loss.
 - Never run the old rest-server on the same files once something prunes. It knows no hold.
 - During a prune, root on the server can read the password from the memory of `tsrestic` or
   `restic`. The module keeps it out of swap and core dumps. Go does not wipe every copy, so

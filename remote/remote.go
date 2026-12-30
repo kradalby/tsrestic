@@ -16,6 +16,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,9 +27,11 @@ import (
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config"
 	"github.com/rclone/rclone/fs/config/configfile"
+	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fs/object"
 	"github.com/rclone/rclone/fs/walk"
+	"github.com/rclone/rclone/lib/oauthutil"
 
 	_ "github.com/kradalby/tsrestic/remote/early"
 )
@@ -41,9 +44,15 @@ var ErrUnavailable = errors.New("remote is not available")
 type Visit = func(name string, size int64, at time.Time) error
 
 // Setup points rclone, which has one configuration per process, to its file.
-// Call it once, before Open.
-func Setup(configPath string, log *slog.Logger) error {
+// loginTokenFiles has a file with a personal login token of Jotta for each
+// section that shall log in with one. Call it once, before Open.
+func Setup(configPath string, loginTokenFiles map[string]string, log *slog.Logger) error {
 	file, err := filepath.EvalSymlinks(configPath)
+	if errors.Is(err, os.ErrNotExist) && len(loginTokenFiles) > 0 {
+		// The first login makes it.
+		file, err = configPath, nil
+	}
+
 	if err != nil {
 		return fmt.Errorf("rclone configuration: %w", err)
 	}
@@ -75,13 +84,42 @@ func Setup(configPath string, log *slog.Logger) error {
 		return fmt.Errorf("rclone configuration: %w", err)
 	}
 
+	loginsMu.Lock()
+	defer loginsMu.Unlock()
+
+	for section, path := range loginTokenFiles {
+		token, err := os.ReadFile(path)
+		if err != nil {
+			return fmt.Errorf("login token of %s: %w", section, err)
+		}
+
+		switch typ, _ := config.FileGetValue(section, "type"); typ {
+		case "":
+			config.FileSetValue(section, "type", jotta)
+		case jotta:
+		default:
+			return fmt.Errorf("login token of %s: only %s has them, not %s", section, jotta, typ)
+		}
+
+		logins[section] = &login{section: section, token: strings.TrimSpace(string(token))}
+	}
+
 	return nil
 }
+
+// jotta is the type of a section for Jottacloud.
+const jotta = "jottacloud"
 
 // login is a section of rclone's configuration.
 type login struct {
 	section string
-	mu      sync.Mutex
+	// token is a personal login token of Jotta, which works once. Without one
+	// the section has to have a login already.
+	token string
+	// refused is the answer to token, if asking again is of no use.
+	refused error
+
+	mu sync.Mutex
 	// last is the attempt that runs or that went well.
 	last *attempt
 }
@@ -154,12 +192,98 @@ func (l *login) try(ctx context.Context, a *attempt) {
 }
 
 func (l *login) connect(ctx context.Context) (fs.Fs, error) {
+	if err := l.exchange(ctx); err != nil {
+		// Only a refused token is worth the old login: its Fs stays, also once Jotta ends
+		// that login. After another failure the next request tries again.
+		if old, _ := config.FileGetValue(l.section, config.ConfigToken); old == "" || l.refused == nil {
+			return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
+		}
+
+		fs.Errorf(l.section, "keeping the login of before: %v", err)
+	}
+
 	f, err := fs.NewFs(ctx, l.section+":")
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 
 	return f, nil
+}
+
+// exchangedKey is the key in a section for the hash of the login token that its
+// login came from. A token with another hash is new.
+const exchangedKey = "tsrestic_login_token_sha256"
+
+// refusedRE finds the answer to a token that is spent or wrong. rclone gives it
+// as text only.
+var refusedRE = regexp.MustCompile(`HTTP error 40[01] `)
+
+// exchange logs in with the login token, unless that has happened, and saves the
+// result.
+func (l *login) exchange(ctx context.Context) error {
+	if l.token == "" {
+		return nil
+	}
+
+	sum := sha256.Sum256([]byte(l.token))
+	id := hex.EncodeToString(sum[:])
+	from, _ := config.FileGetValue(l.section, exchangedKey)
+
+	if old, _ := config.FileGetValue(l.section, config.ConfigToken); old != "" && from == id {
+		return nil
+	}
+
+	if l.refused != nil {
+		return l.refused
+	}
+
+	// The token is spent once Jotta answers, so the answer needs a place first.
+	config.FileSetValue(l.section, "type", jotta)
+
+	if err := config.LoadedData().Save(); err != nil {
+		return fmt.Errorf("saving a login: %w", err)
+	}
+
+	backend, err := fs.Find(jotta)
+	if err != nil {
+		return fmt.Errorf("login token: %w", err)
+	}
+
+	// Not into the section, which would be left with half a login.
+	values := configmap.Simple{}
+	_, err = fs.BackendConfig(ctx, l.section, values, backend, configmap.Simple{
+		"config_type":         "standard",
+		"config_login_token":  l.token,
+		"config_non_standard": "false",
+	}, fs.ConfigIn{})
+
+	if err != nil && refusedRE.MatchString(err.Error()) {
+		l.refused = fmt.Errorf("jotta refused the login token of %s, which works only once: make a new one, replace the old one with it and restart", l.section)
+
+		return l.refused
+	}
+
+	if err != nil {
+		return fmt.Errorf("login token: %w", err)
+	}
+
+	if got, err := oauthutil.GetToken(l.section, values); err != nil || got.RefreshToken == "" {
+		return errors.New("login token: Jotta's answer has no login that lasts")
+	}
+
+	// Where the repositories are does not change with the login.
+	delete(values, "device")
+	delete(values, "mountpoint")
+
+	values[exchangedKey] = id
+	for key, value := range values {
+		config.FileSetValue(l.section, key, value)
+	}
+
+	// If it fails it says so, and the login still works until a restart.
+	config.SaveConfig()
+
+	return nil
 }
 
 // Store is a folder of a remote.

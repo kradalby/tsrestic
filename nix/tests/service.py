@@ -66,6 +66,27 @@ with subtest("a real client backs up, checks and restores"):
         "diff -r /data /restored/data",
     )
 
+with subtest("a restore over a bad path, with the patched TCP"):
+    # TODO(gvisor-patches): only a patch has this name, and Tailscale turns RACK off.
+    process = "/proc/$(systemctl show -P MainPID tsrestic)"
+    server.succeed(
+        f"grep -qa sackedOutsideRecovery {process}/exe",
+        f"grep -qzx TS_NETSTACK_ENABLE_RACK=true {process}/environ",
+        # The jitter reorders. It loses many packets at once, as the server sends them so.
+        "tc qdisc add dev eth1 root netem limit 100000 delay 15ms 1ms loss 1%",
+    )
+    dropped = "tc -s qdisc show dev eth1 | grep -E 'dropped [1-9]'"
+    for i in range(10):
+        alpha.succeed(
+            # Far more than it takes: only a hang fails, not a slow machine.
+            f"timeout 300 {main} --no-cache restore latest --verify --target /bad-path{i}",
+            f"diff -r /data /bad-path{i}/data",
+        )
+        # The packets are few and large, so one restore may get through without a loss.
+        if server.execute(dropped)[0] == 0:
+            break
+    server.succeed(dropped, "tc qdisc del dev eth1 root")
+
 with subtest("request table"):
     for body in ("stored", "a lock"):
         typ = "locks" if body == "a lock" else "data"

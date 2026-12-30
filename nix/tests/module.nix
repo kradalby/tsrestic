@@ -5,6 +5,7 @@
   nixpkgs,
   pkgs,
   module,
+  package,
 }:
 let
   inherit (pkgs) lib;
@@ -109,7 +110,12 @@ let
     }
   ];
 
+  rack =
+    package:
+    (eval { inherit package; }).systemd.services.tsrestic.environment.TS_NETSTACK_ENABLE_RACK or null;
+
   results = {
+    rack = rack package == "true" && rack (package.override { }) == "true" && rack pkgs.hello == null;
     accepted =
       lib.all
         (

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -25,6 +27,13 @@ import (
 )
 
 var (
+	// errNoUndo means that there is no way back from a bad prune.
+	errNoUndo = errors.New("no undo")
+	// errDates means that the time of a snapshot cannot be trusted, by which
+	// restic would choose what goes.
+	errDates = errors.New("snapshots with doubtful times")
+	// errID means that the ID of a repository could be a path.
+	errID = errors.New("the config of the repository has an ID that restic does not make")
 	// errClients means that clients did not stop in time.
 	errClients  = errors.New("clients still have locks")
 	errStopping = errors.New("the server stops")
@@ -38,9 +47,12 @@ var (
 )
 
 const (
+	undoAge = 25 * time.Hour
 	// lockAge is more than the 30 minutes after which restic gives up a lock
 	// that it could not refresh.
 	lockAge = 35 * time.Minute
+	// dateGap leaves room for a long backup, whose time is that of its start.
+	dateGap = 48 * time.Hour
 	// noteAge is more than a write to a cloud can be late.
 	noteAge = 24 * time.Hour
 	// retryLock is for a cloud that still lists a lock which is gone.
@@ -61,6 +73,9 @@ var (
 	runTime = 24 * time.Hour
 	// drainTime is less than what stopTime leaves after interruptTime.
 	drainTime = 20 * time.Second
+	// maxSnapshots is for the list of restic, in bytes. A client chooses how long
+	// the tags in it are.
+	maxSnapshots = 64 << 20
 )
 
 // pruner deletes the old backups of a repository. A client may have added
@@ -243,6 +258,10 @@ func (p *pruner) run(ctx context.Context) (err error) {
 	closeSocket := func() {}
 	defer func() { err = errors.Join(err, p.endHold(ctx, closeSocket)) }()
 
+	if err := p.checkUndo(ctx); err != nil {
+		return err
+	}
+
 	if err := p.takeInventory(ctx); err != nil {
 		return err
 	}
@@ -376,6 +395,14 @@ func (p *pruner) tryHold(ctx context.Context, atMost time.Duration) (taken bool,
 func (p *pruner) work(ctx context.Context, socket string) error {
 	p.removeCheckCaches()
 
+	if err := p.checkID(ctx, socket); err != nil {
+		return err
+	}
+
+	if err := p.checkDates(ctx, socket); err != nil {
+		return err
+	}
+
 	for _, args := range [][]string{
 		// The index may be a client's lie about where the data is.
 		{"repair", "index", "--read-all-packs", retryLock},
@@ -387,6 +414,11 @@ func (p *pruner) work(ctx context.Context, socket string) error {
 		if err := p.restic(ctx, socket, p.out, args...); err != nil {
 			return err
 		}
+	}
+
+	// Again, because reading may have taken longer than a ZFS snapshot is kept.
+	if err := p.checkUndo(ctx); err != nil {
+		return err
 	}
 
 	if err := p.restic(ctx, socket, p.out, append([]string{"forget", retryLock}, p.conf.Keep...)...); err != nil {
@@ -445,6 +477,55 @@ func (p *pruner) removeCheckCaches() {
 	if err != nil {
 		p.log.Warn("the cache of a killed restic check is left", "err", err)
 	}
+}
+
+// checkUndo returns an error unless there is a recent snapshot of the dataset
+// that has the repository. A cloud has none.
+func (p *pruner) checkUndo(ctx context.Context) error {
+	if p.root == "" {
+		p.sayf("the only undo is the trash of the cloud")
+
+		return nil
+	}
+
+	dataset, err := p.zfs(ctx, "list", "-H", "-o", "name", filepath.Join(p.root, p.name))
+	if err != nil {
+		return err
+	}
+
+	times, err := p.zfs(ctx, "list", "-Hp", "-t", "snapshot", "-d", "1", "-o", "creation", "-S", "creation", dataset)
+	if err != nil {
+		return err
+	}
+
+	if times == "" {
+		return fmt.Errorf("%w: %s has no snapshot", errNoUndo, dataset)
+	}
+
+	newest, _, _ := strings.Cut(times, "\n")
+
+	seconds, err := strconv.ParseInt(newest, 10, 64)
+	if err != nil {
+		return fmt.Errorf("%w: time of the newest snapshot: %w", errNoUndo, err)
+	}
+
+	if age := time.Since(time.Unix(seconds, 0)); age < 0 || age > undoAge {
+		return fmt.Errorf("%w: the newest snapshot of %s is %s old", errNoUndo, dataset, age.Round(time.Minute))
+	}
+
+	return nil
+}
+
+func (p *pruner) zfs(ctx context.Context, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "zfs", args...)
+	cmd.Stderr = p.out
+
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("%w: zfs %s: %w", errNoUndo, strings.Join(args, " "), err)
+	}
+
+	return strings.TrimSpace(string(out)), nil
 }
 
 // waitForClients returns when there is no lock.
@@ -548,6 +629,108 @@ func (p *pruner) removeObject(ctx context.Context, typ, name string) error {
 	defer cancel()
 
 	return p.remove(ctx, t)
+}
+
+// checkID has to come ahead of any other restic. A client chooses the ID, and
+// restic names a directory in its cache after it without a look. As a path it would
+// lead the clean-up of the cache to the files of others.
+func (p *pruner) checkID(ctx context.Context, socket string) error {
+	var out bytes.Buffer
+	if err := p.restic(ctx, socket, &out, "cat", "config", "--no-cache", "--no-lock"); err != nil {
+		return err
+	}
+
+	var conf struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &conf); err != nil {
+		return fmt.Errorf("reading the config: %w", err)
+	}
+
+	if !isID(conf.ID) {
+		return errID
+	}
+
+	return nil
+}
+
+func isID(id string) bool {
+	_, ok := keyOf(id)
+
+	return ok && id == strings.ToLower(id)
+}
+
+// checkDates compares the time that each snapshot claims with that of its
+// arrival, which no client chooses.
+func (p *pruner) checkDates(ctx context.Context, socket string) error {
+	// Ahead of restic, whose list has no limit of its own.
+	arrivals := map[string]time.Time{}
+
+	if err := p.each(ctx, "snapshots", func(name string, _ int64, at time.Time) error {
+		arrivals[name] = at
+		if len(arrivals) > maxArrivals {
+			return errTooMany
+		}
+
+		return nil
+	}); err != nil {
+		return fmt.Errorf("reading arrivals: %w", cmp.Or(context.Cause(ctx), err))
+	}
+
+	listing, tooMany := context.WithCancelCause(ctx)
+	defer tooMany(nil)
+
+	out := &capped{full: func() { tooMany(errTooMany) }}
+	if err := p.restic(listing, socket, out, "snapshots", "--json", "--no-lock"); err != nil {
+		return err
+	}
+
+	var snapshots []struct {
+		ID   string    `json:"id"`
+		Time time.Time `json:"time"`
+	}
+	if err := json.Unmarshal(out.buf.Bytes(), &snapshots); err != nil {
+		return fmt.Errorf("reading snapshots: %w", err)
+	}
+
+	doubts := []error{}
+
+	for _, s := range snapshots {
+		at, ok := arrivals[s.ID]
+		delete(arrivals, s.ID)
+
+		if !ok {
+			doubts = append(doubts, fmt.Errorf("%s: the server does not have it", s.ID))
+		} else if at.Sub(s.Time).Abs() > dateGap {
+			doubts = append(doubts, fmt.Errorf("%s: says %s, arrived %s", s.ID, s.Time.Format(time.RFC3339), at.Format(time.RFC3339)))
+		}
+	}
+
+	for name := range arrivals {
+		doubts = append(doubts, fmt.Errorf("%s: restic does not know it", name))
+	}
+
+	if len(doubts) > 0 {
+		return fmt.Errorf("%w:\n%w", errDates, errors.Join(doubts...))
+	}
+
+	return nil
+}
+
+// capped keeps up to maxSnapshots bytes. More ends the run by full.
+type capped struct {
+	buf  bytes.Buffer
+	full func()
+}
+
+func (c *capped) Write(p []byte) (int, error) {
+	if c.buf.Len()+len(p) > maxSnapshots {
+		c.full()
+
+		return len(p), nil
+	}
+
+	return c.buf.Write(p)
 }
 
 func (p *pruner) restic(ctx context.Context, socket string, stdout io.Writer, args ...string) error {

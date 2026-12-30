@@ -70,14 +70,15 @@ func TestWrongList(t *testing.T) {
 		steps     int
 	}{
 		{"", "snapshots", true, errNoSnapshots, 0},
-		{"repair", "data", true, errChanged, 1},
-		{"repair", "index", false, errChanged, 1},
-		{"check", "data", false, errChanged, 2},
-		{"forget", "snapshots", false, errChanged, 3},
-		{"prune", "snapshots", true, errChanged, 4},
-		{"prune", "snapshots", false, errChanged, 4},
-		{"prune", "index", false, errChanged, 4},
-		{"prune", "data", false, errChanged, 4},
+		{"snapshots", "snapshots", false, errChanged, 2},
+		{"repair", "data", true, errChanged, 3},
+		{"repair", "index", false, errChanged, 3},
+		{"check", "data", false, errChanged, 4},
+		{"forget", "snapshots", false, errChanged, 5},
+		{"prune", "snapshots", true, errChanged, 6},
+		{"prune", "snapshots", false, errChanged, 6},
+		{"prune", "index", false, errChanged, 6},
+		{"prune", "data", false, errChanged, 6},
 	} {
 		name := tt.step + " " + tt.typ
 		if tt.all {
@@ -118,7 +119,7 @@ func TestWrongList(t *testing.T) {
 				require.Equal(t, before, s.backups(t))
 			}
 
-			if tt.steps < 2 {
+			if tt.steps < 4 {
 				require.Equal(t, index, s.mine(t), "the index too")
 			}
 		})
@@ -463,7 +464,7 @@ func TestUnread(t *testing.T) {
 	require.ErrorIs(t, err, prune.ErrFailed)
 	require.Contains(t, out, errUnread.Error())
 	require.NotContains(t, out, errDeletes.Error(), "the server itself refused them")
-	require.Len(t, s.started(t), 1)
+	require.Len(t, s.started(t), 3)
 	require.Equal(t, before, s.backups(t))
 	s.restores(t, src)
 

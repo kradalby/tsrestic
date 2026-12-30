@@ -148,6 +148,7 @@ func newPruneSite(t *testing.T, backend string) *pruneSite {
 	t.Setenv("RESTIC_CACHE_DIR", filepath.Join(dir, "cache"))
 
 	s.fakeRestic(t)
+	fakes(t, "zfs", zfsAnswers(ago(time.Hour)))
 
 	return s
 }
@@ -429,6 +430,8 @@ func TestPrune(t *testing.T) {
 		require.NoError(t, err)
 
 		steps := []string{
+			"cat config --no-cache --no-lock",
+			"snapshots --json --no-lock",
 			"repair index --read-all-packs --retry-lock=30m",
 			"check --read-data --retry-lock=30m",
 			"forget --retry-lock=30m " + keepTwo + " --keep-hourly=1",
@@ -639,14 +642,14 @@ func TestPruneHTTPS(t *testing.T) {
 	code, out = call(encrypted)
 	require.Equal(t, 200, code)
 	require.True(t, strings.HasSuffix(out, "\n"+prune.Done+"\n"), out)
-	require.Len(t, s.started(t), 4)
+	require.Len(t, s.started(t), 6)
 
 	s.conf.Tailnets["n"].PruneHTTPS = false
 
 	code, out = call(plain)
 	require.Equal(t, 200, code)
 	require.True(t, strings.HasSuffix(out, "\n"+prune.Done+"\n"), out)
-	require.Len(t, s.started(t), 4)
+	require.Len(t, s.started(t), 6)
 }
 
 // TestEnvironment: what the server may use is too little for the restic of a big
@@ -693,6 +696,195 @@ func TestLeftovers(t *testing.T) {
 	require.ElementsMatch(t, keep, s.snapshots(t))
 	require.Less(t, len(s.backups(t)), len(before))
 	s.must(t, "mine", "check", "--read-data")
+}
+
+func ago(d time.Duration) string { return fmt.Sprintf("echo %d", time.Now().Add(-d).Unix()) }
+
+// zfsAnswers is a zfs with a dataset for the store, and what it says of its
+// snapshots.
+func zfsAnswers(snapshots string) string {
+	return `case "$*" in
+"list -H -o name /"*"/s/"*) echo tank/undo ;;
+"list -Hp -t snapshot -d 1 -o creation -S creation tank/undo") ` + snapshots + `
+: ;;
+*) exit 1 ;;
+esac`
+}
+
+func TestUndo(t *testing.T) {
+	s := newPruneSite(t, "disk")
+	s.fill(t, "mine", fiveAges...)
+
+	for _, tt := range []struct {
+		name string
+		zfs  string
+		want string
+	}{
+		{"none", "", "has no snapshot"},
+		{"no dataset", "exit 1", "exit status 1"},
+		{"a list that breaks", ago(time.Hour) + "; exit 1", "exit status 1"},
+		{"not a time", "echo -", "parsing"},
+		{"too old", ago(26 * time.Hour), "26h0m0s old"},
+		{"in the future", ago(-time.Hour), "-1h0m0s old"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fakes(t, "zfs", zfsAnswers(tt.zfs))
+
+			out := s.refused(t, prune.ErrFailed, tt.want)
+			require.Contains(t, out, errNoUndo.Error())
+			require.Empty(t, s.started(t))
+			require.Zero(t, testutil.ToFloat64(s.metrics.pruned.WithLabelValues("n", "s", "mine")))
+		})
+	}
+
+	t.Run("no zfs", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		s.refused(t, prune.ErrFailed, errNoUndo.Error())
+	})
+
+	// It goes while restic reads.
+	gone := filepath.Join(t.TempDir(), "gone")
+
+	fakes(t, "zfs", zfsAnswers(fmt.Sprintf("[ -e '%s' ] || %s", gone, ago(time.Hour))))
+	s.watch(func(*http.Request) {
+		if s.step() == "check" {
+			os.WriteFile(gone, nil, 0o600)
+		}
+	})
+
+	before := s.backups(t)
+	out, err := s.prune(t)
+	require.ErrorIs(t, err, prune.ErrFailed)
+	require.Contains(t, out, "has no snapshot")
+	require.Equal(t, "check", s.step())
+	require.Equal(t, before, s.backups(t))
+	s.watch(func(*http.Request) {})
+
+	fakes(t, "zfs", zfsAnswers(ago(24*time.Hour)+"; "+ago(26*time.Hour)))
+
+	_, err = s.prune(t)
+	require.NoError(t, err)
+}
+
+func TestDates(t *testing.T) {
+	junk := func(name string) func(*testing.T, *pruneSite) string {
+		return func(t *testing.T, s *pruneSite) string {
+			t.Helper()
+			require.NoError(t, os.WriteFile(filepath.Join(s.dir("mine"), "snapshots", name), []byte("junk"), 0o600))
+
+			return name
+		}
+	}
+	made := func(age time.Duration) func(*testing.T, *pruneSite) string {
+		return func(t *testing.T, s *pruneSite) string {
+			t.Helper()
+			s.must(t, "mine", "backup", "--time", time.Now().Add(-age).Format(time.DateTime), t.TempDir())
+
+			return ""
+		}
+	}
+
+	for _, tt := range []struct {
+		name string
+		add  func(*testing.T, *pruneSite) string
+		want error
+	}{
+		{"47 h back", made(47 * time.Hour), nil},
+		{"49 h back", made(49 * time.Hour), errDates},
+		{"49 h ahead", made(-49 * time.Hour), errDates},
+		{"a name that restic ignores", junk("junk"), errDates},
+		{"junk", junk(hex.EncodeToString(make([]byte, 32))), prune.ErrFailed},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newPruneSite(t, "disk")
+			s.fill(t, "mine", 30*time.Hour, 0)
+
+			known := s.snapshots(t)
+			name := tt.add(t, s)
+			before := s.mine(t)
+			s.keep("mine", "--keep-within=1h")
+
+			out, err := s.prune(t)
+
+			if tt.want == nil {
+				require.NoError(t, err)
+
+				return
+			}
+
+			require.ErrorIs(t, err, prune.ErrFailed)
+
+			if tt.want == errDates { //nolint:errorlint // which case it is
+				require.Contains(t, out, errDates.Error())
+
+				if name == "" {
+					name = slices.DeleteFunc(s.snapshots(t), func(id string) bool { return slices.Contains(known, id) })[0]
+				}
+
+				require.Contains(t, out, name)
+
+				for _, id := range known {
+					require.NotContains(t, out, id)
+				}
+			} else {
+				require.Contains(t, out, "restic snapshots: exit status")
+			}
+
+			require.Len(t, s.started(t), 2)
+			require.Equal(t, before, s.mine(t))
+		})
+	}
+}
+
+// TestSnapshotGone: somebody else deletes in the repository.
+func TestSnapshotGone(t *testing.T) {
+	s := newPruneSite(t, "disk")
+	s.fill(t, "mine", 30*time.Hour, 0)
+
+	gone := s.snapshots(t)[0]
+
+	var lists atomic.Int64
+
+	s.watch(func(r *http.Request) {
+		// The server reads the first two.
+		if r.URL.Path == "/snapshots/" && lists.Add(1) == 3 {
+			os.Remove(filepath.Join(s.dir("mine"), "snapshots", gone))
+		}
+	})
+
+	out, err := s.prune(t)
+	require.ErrorIs(t, err, prune.ErrFailed)
+	require.Contains(t, out, "a list of snapshots lacks 1 and has 0 others")
+	require.Len(t, s.started(t), 2)
+}
+
+// TestJunkSnapshots: a client adds snapshots with times that the server cannot
+// doubt. They fill every count, and a window keeps the good ones all the same.
+func TestJunkSnapshots(t *testing.T) {
+	for _, tt := range []struct {
+		rules []string
+		left  int
+	}{
+		// config refuses this one.
+		{[]string{"--keep-daily=2"}, 0},
+		{[]string{"--keep-daily=2", "--keep-within=7d"}, len(fiveAges)},
+	} {
+		s := newPruneSite(t, "disk")
+		src := s.fill(t, "mine", fiveAges...)
+		good := s.snapshots(t)
+		s.keep("mine", tt.rules...)
+
+		// Never on the same day.
+		for _, ahead := range []time.Duration{20 * time.Hour, 46 * time.Hour} {
+			s.must(t, "mine", "backup", "--time", time.Now().Add(ahead).Format(time.DateTime), src)
+		}
+
+		_, err := s.prune(t)
+		require.NoError(t, err)
+
+		left := slices.DeleteFunc(s.snapshots(t), func(id string) bool { return !slices.Contains(good, id) })
+		require.Len(t, left, tt.left, tt.rules)
+	}
 }
 
 // setForTesting changes a limit until the end of the test.
@@ -1253,7 +1445,12 @@ func TestDeleteNotAsked(t *testing.T) {
 
 // TestTooMany: a client cannot fill the memory of the server.
 func TestTooMany(t *testing.T) {
-	s := newSite(t, "disk")
+	s := newPruneSite(t, "disk")
+	s.fill(t, "mine", 30*time.Hour, 0)
+	setForTesting(t, &maxSnapshots, 100)
+	s.refused(t, prune.ErrFailed, errTooMany.Error())
+	require.Len(t, s.started(t), 2)
+
 	s.wrap(func(next storage) storage { return endless{next} })
 
 	// It has to remove some dead locks to get to the others.
@@ -1261,6 +1458,13 @@ func TestTooMany(t *testing.T) {
 	require.NoError(t, err)
 	require.Positive(t, live)
 	require.Len(t, dead, maxArrivals)
+
+	// Without a list by restic, for which the server has no limit.
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	require.ErrorIs(t, s.pruner(t).checkDates(ctx, "/nowhere"), errTooMany)
+	require.Empty(t, s.started(t))
 }
 
 // endless has more old objects than anyone may hold.
@@ -1501,17 +1705,17 @@ func TestStopped(t *testing.T) {
 	}{
 		{"check", func(r *http.Request, step string) bool {
 			return step == "check" && strings.HasPrefix(r.URL.Path, "/data/")
-		}, 2},
+		}, 4},
 		{"forget", func(r *http.Request, _ string) bool {
 			return r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/snapshots/")
-		}, 3},
+		}, 5},
 		{"between forget and prune", func(r *http.Request, step string) bool {
 			// The last that restic does is to remove its lock.
 			return step == "forget" && r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/locks/")
-		}, 3},
+		}, 5},
 		{"prune", func(r *http.Request, step string) bool {
 			return step == "prune" && r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/data/")
-		}, 4},
+		}, 6},
 	} {
 		for _, who := range []string{"client", "server"} {
 			t.Run(tt.name+", "+who, func(t *testing.T) {
@@ -1783,6 +1987,53 @@ func TestKill(t *testing.T) {
 			s.must(t, "mine", "check", "--read-data")
 		})
 	}
+}
+
+// TestBadID: restic would take the ID for a path in its cache, so no other restic
+// may run before the look at it.
+func TestBadID(t *testing.T) {
+	good := id("a")
+	require.True(t, isID(good))
+
+	s := newPruneSite(t, "disk")
+	s.fill(t, "mine", 0)
+
+	before := s.backups(t)
+
+	for _, bad := range []string{"", ".", "..", "../" + good, good[3:] + "/..", "/" + good, good + "/", good[1:], good + "a", strings.ToUpper(good), "x" + good[1:]} {
+		require.False(t, isID(bad), bad)
+		fakes(t, "restic", fmt.Sprintf("echo \"$$ $*\" >>'%s'\necho '{\"version\":2,\"id\":\"%s\"}'", s.restics, bad))
+		s.refused(t, prune.ErrFailed, errID.Error())
+		require.Equal(t, []string{"cat config --no-cache --no-lock"}, s.started(t))
+	}
+
+	require.Equal(t, before, s.backups(t))
+}
+
+// TestForgedID does so with the real restic, and files of others in reach.
+func TestForgedID(t *testing.T) {
+	bin := os.Getenv("FORGE_BIN")
+	if bin == "" {
+		t.Skip("no FORGE_BIN")
+	}
+
+	s := newPruneSite(t, "disk")
+	s.fill(t, "mine", 0)
+
+	cache := os.Getenv("RESTIC_CACHE_DIR")
+	other := filepath.Join(filepath.Dir(cache), "other", "index", "ab", id("other"))
+	require.NoError(t, os.MkdirAll(filepath.Dir(other), 0o700))
+	require.NoError(t, os.WriteFile(other, nil, 0o600))
+
+	cmd := exec.CommandContext(t.Context(), bin, "-test.run=^TestForge$")
+	cmd.Env = append(os.Environ(), "RESTIC_PASSWORD=geheim", "FORGE_REPO="+s.dir("mine"), "FORGE_STEP=id", "FORGE_ID=../other")
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
+
+	s.refused(t, prune.ErrFailed, errID.Error())
+	require.Len(t, s.started(t), 1)
+	require.FileExists(t, other)
+	require.NoDirExists(t, cache)
 }
 
 // TestForgedIndex: a client adds packs, and an index that says they hold what the

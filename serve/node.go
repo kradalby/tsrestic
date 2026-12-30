@@ -16,6 +16,7 @@ import (
 	"github.com/kradalby/kra/tsauth"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"golang.org/x/sync/semaphore"
 	"tailscale.com/client/local"
 	"tailscale.com/ipn"
 	"tailscale.com/tailcfg/peercap"
@@ -40,7 +41,10 @@ type node struct {
 	tailnet tsauth.Tailnet
 	ops     http.Handler // nil unless the node has ops
 	metrics *metrics
-	log     *slog.Logger
+	// pruneSlot and stop are those of the Server.
+	pruneSlot *semaphore.Weighted
+	stop      <-chan struct{}
+	log       *slog.Logger
 }
 
 // Node returns the handler for connections that arrive on the node in the named
@@ -48,12 +52,14 @@ type node struct {
 // caller, so only code can put another one here, never the configuration.
 func (s *Server) Node(name string, tailnet tsauth.Tailnet) (http.Handler, error) {
 	n := &node{
-		name:    name,
-		conf:    s.conf.Tailnets[name],
-		stores:  s.stores[name],
-		tailnet: tailnet,
-		metrics: s.metrics,
-		log:     s.log.With("tailnet", name),
+		name:      name,
+		conf:      s.conf.Tailnets[name],
+		stores:    s.stores[name],
+		tailnet:   tailnet,
+		metrics:   s.metrics,
+		pruneSlot: s.pruneSlot,
+		stop:      s.stop,
+		log:       s.log.With("tailnet", name),
 	}
 
 	s.metrics.nodeUp(name, n.up)
@@ -80,10 +86,16 @@ func (n *node) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	t, parsed := parse(r.RequestURI)
 	res := &counted{ResponseWriter: w}
 
-	ctx, cancel := context.WithTimeout(r.Context(), requestTime)
-	defer cancel()
+	if t.typ == typPrune {
+		// Else net/http would read the password of a refused call, to use the
+		// connection again.
+		w.Header().Set("Connection", "close")
+	} else {
+		ctx, cancel := context.WithTimeout(r.Context(), requestTime)
+		defer cancel()
 
-	r = r.WithContext(ctx)
+		r = r.WithContext(ctx)
+	}
 
 	// Deferred, because a broken download ends in a panic.
 	defer func() { n.metrics.request(n.name, r.Method, t.typ, res.code) }()
@@ -134,7 +146,11 @@ func (n *node) serve(w *counted, r *http.Request, t target) error {
 		return fmt.Errorf("%w: %s: no such store", errCap, who.Node.Name)
 	}
 
-	repo, err := st.repository(t.repo)
+	if act == authz.Prune {
+		return n.prune(w, r, st, t, who.Node.Name)
+	}
+
+	repo, err := st.repository(t.repo, false)
 	if err != nil {
 		return fmt.Errorf("%w: %w", errBackend, err)
 	}
@@ -165,6 +181,8 @@ func action(method string, t target) (authz.Action, bool) {
 	switch {
 	case method == http.MethodGet || method == http.MethodHead:
 		return authz.Read, true
+	case method == http.MethodPost && t.typ == typPrune:
+		return authz.Prune, true
 	case method == http.MethodPost && !t.isList(),
 		method == http.MethodDelete && t.typ == typLocks && t.id != "":
 		return authz.Append, true
@@ -176,7 +194,7 @@ func action(method string, t target) (authz.Action, bool) {
 // read passes on a GET or HEAD.
 func (r *repository) read(w *counted, req *http.Request, t target) error {
 	switch {
-	case t.typ == typCreate, t.isList() && req.Method != http.MethodGet:
+	case t.typ == typCreate, t.typ == typPrune, t.isList() && req.Method != http.MethodGet:
 		return errRule
 	case t.isList() && req.Header.Get("Accept") != listV2:
 		return errListV1
@@ -213,7 +231,7 @@ func readResult(w *counted, req *http.Request, err error) error {
 		return fmt.Errorf("%w: %s answered %d", errBackend, req.Method, w.code)
 	case w.code != 0 && (err != nil || req.Method == http.MethodGet && w.short()):
 		return fmt.Errorf("%w: %w", errCutShort, cmp.Or(err, io.ErrUnexpectedEOF))
-	case errors.Is(err, errNoRepo):
+	case errors.Is(err, errNoRepo), errors.Is(err, errHeld):
 		return err
 	case err != nil:
 		return fmt.Errorf("%w: %w", errBackend, err)
@@ -324,6 +342,8 @@ type metrics struct {
 	rejects  *prometheus.CounterVec
 	received *prometheus.CounterVec
 	arrivals *prometheus.GaugeVec
+	pruned   *prometheus.GaugeVec
+	prunedAt *prometheus.GaugeVec
 }
 
 func newMetrics(reg prometheus.Registerer) *metrics {
@@ -342,8 +362,14 @@ func newMetrics(reg prometheus.Registerer) *metrics {
 		arrivals: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "tsrestic_snapshot_arrival_timestamp_seconds", Help: "When the newest snapshot of a repository arrived.",
 		}, labels[:3]),
+		pruned: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "tsrestic_prune_success", Help: "Whether the last prune since the start of the server went well.",
+		}, labels[:3]),
+		prunedAt: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "tsrestic_prune_last_run_timestamp_seconds", Help: "When the last prune since the start of the server ended.",
+		}, labels[:3]),
 	}
-	reg.MustRegister(m.requests, m.rejects, m.received, m.arrivals)
+	reg.MustRegister(m.requests, m.rejects, m.received, m.arrivals, m.pruned, m.prunedAt)
 
 	return m
 }

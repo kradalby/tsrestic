@@ -120,7 +120,7 @@ func (s *store) repositories(ctx context.Context) ([]string, error) {
 func (s *store) lastArrival(ctx context.Context, repo string) (time.Time, error) {
 	var newest time.Time
 
-	r, err := s.repository(repo)
+	r, err := s.repository(repo, false)
 	if err != nil {
 		return newest, err
 	}

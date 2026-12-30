@@ -30,7 +30,7 @@ func (w *widest) Write(p []byte) (int, error) {
 func TestListIsNotHeld(t *testing.T) {
 	s := newSite(t, "disk")
 	want := map[string]int64{}
-	mine, err := s.store.repository("mine")
+	mine, err := s.store.repository("mine", false)
 	require.NoError(t, err)
 
 	for i := range 3000 {
@@ -115,6 +115,15 @@ func TestArrivalMetric(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(s.root, "s", "file"), nil, 0o600))
 		require.NoError(t, os.Mkdir(filepath.Join(s.root, "s", "no+name"), 0o700))
 		require.NoError(t, os.Mkdir(filepath.Join(s.root, "s", "empty"), 0o700))
+
+		// As for clients, who may add meanwhile: a prune compares two lists.
+		first := s.open.Load()
+		forClients := func(repo string, appendOnly bool) (storage, error) {
+			require.True(t, appendOnly)
+
+			return (*first)(repo, appendOnly)
+		}
+		s.open.Store(&forClients)
 
 		repos := s.readArrivals(t.Context(), "n", "s", nil)
 		require.ElementsMatch(t, []string{"mine", "other", "empty"}, repos)

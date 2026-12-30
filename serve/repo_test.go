@@ -30,7 +30,7 @@ func TestSecondLine(t *testing.T) {
 			req := target{typ: "data", id: id("x")}.request(method)
 			req.Body, req.ContentLength = io.NopCloser(strings.NewReader("x")), 1
 
-			mine, err := s.store.repository("mine")
+			mine, err := s.store.repository("mine", false)
 			require.NoError(t, err)
 
 			var res result

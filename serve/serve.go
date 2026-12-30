@@ -1,9 +1,12 @@
 // Package serve is the append-only restic server: it lets a caller add to the
-// repositories of its grants, and delete nothing but locks.
+// repositories of its grants, and delete nothing but locks. A caller may also ask
+// for a prune, whose rules only the configuration has. That runs restic here, on
+// a socket of its own and while no caller adds.
 package serve
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -16,6 +19,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
 	"tailscale.com/tsnet"
 
 	"github.com/kradalby/tsrestic/config"
@@ -31,18 +35,24 @@ type Server struct {
 	limits  limits
 	metrics *metrics
 	gather  prometheus.Gatherer
-	log     *slog.Logger
+	// pruneSlot is taken by the prune that runs.
+	pruneSlot *semaphore.Weighted
+	// stop is closed when the server stops, which ends a prune.
+	stop chan struct{}
+	log  *slog.Logger
 }
 
 // New opens every store. It listens to nothing yet.
 func New(conf *config.Config, reg *prometheus.Registry, log *slog.Logger) (*Server, error) {
 	s := &Server{
-		conf:    conf,
-		stores:  map[string]map[string]*store{},
-		limits:  limits{clients: map[client]int{}},
-		metrics: newMetrics(reg),
-		gather:  reg,
-		log:     log,
+		conf:      conf,
+		stores:    map[string]map[string]*store{},
+		limits:    limits{clients: map[client]int{}},
+		metrics:   newMetrics(reg),
+		gather:    reg,
+		pruneSlot: semaphore.NewWeighted(1),
+		stop:      make(chan struct{}),
+		log:       log,
 	}
 
 	for name, t := range conf.Tailnets {
@@ -67,6 +77,8 @@ func New(conf *config.Config, reg *prometheus.Registry, log *slog.Logger) (*Serv
 func (s *Server) Run(ctx context.Context) error {
 	g, ctx := errgroup.WithContext(ctx)
 	handlers := map[net.Listener]http.Handler{}
+
+	defer context.AfterFunc(ctx, func() { close(s.stop) })()
 
 	// Nobody is served before everything is there, so nothing is cut off if
 	// something is not.
@@ -93,6 +105,19 @@ func (s *Server) Run(ctx context.Context) error {
 		}
 
 		handlers[s.limit(ln, name, client)] = h
+
+		if t.PruneHTTPS {
+			ln, err := srv.Listen("tcp", ":443")
+			if err != nil {
+				return fmt.Errorf("tailnet %s: listening: %w", name, err)
+			}
+
+			// Not ListenTLS, which waits for the tailnet and fails without a
+			// certificate. Backups must go on then, and only a prune is lost.
+			handlers[tls.NewListener(s.limit(ln, name, client), &tls.Config{
+				GetCertificate: client.GetCertificate, MinVersion: tls.VersionTLS13,
+			})] = h
+		}
 	}
 
 	for ln, h := range handlers {

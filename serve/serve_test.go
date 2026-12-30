@@ -179,6 +179,7 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 
+	filled = filepath.Join(dir, "filled")
 	conf := filepath.Join(dir, "rclone.conf")
 	if err := errors.Join(os.WriteFile(conf, nil, 0o600), remote.Setup(conf, nil, slog.New(slog.DiscardHandler))); err != nil {
 		panic(err)

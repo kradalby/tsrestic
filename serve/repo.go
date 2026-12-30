@@ -3,10 +3,14 @@ package serve
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
+
+	"golang.org/x/sync/semaphore"
 
 	"github.com/kradalby/tsrestic/config"
 	"github.com/kradalby/tsrestic/remote"
@@ -49,9 +53,17 @@ type store struct {
 // writes keeps the uploads to one repository apart.
 type writes struct {
 	slots chan struct{}
+	// pruning is locked from the call for a prune to its end.
+	pruning sync.Mutex
+	// uploads counts what clients add. A prune takes all of it, which is its hold
+	// on the repository.
+	uploads *semaphore.Weighted
 
 	mu      sync.Mutex
 	running map[string]bool
+	// locks has when a client stored each lock that it did not remove, because a
+	// cloud may leave one out of a list.
+	locks map[string]time.Time
 }
 
 func newStore(conf *config.Store) (*store, error) {
@@ -86,15 +98,18 @@ type repository struct {
 
 	name    string
 	storage storage
+	// local is set for the server itself and for the restic of a prune. They
+	// neither wait for clients nor stop for a hold.
+	local bool
 }
 
-func (s *store) repository(name string) (*repository, error) {
-	st, err := s.open(name, true)
+func (s *store) repository(name string, local bool) (*repository, error) {
+	st, err := s.open(name, !local)
 	if err != nil {
 		return nil, err
 	}
 
-	return &repository{store: s, name: name, storage: st}, nil
+	return &repository{store: s, name: name, storage: st, local: local}, nil
 }
 
 // writesTo returns the uploads to a repository. Only a write may call it, or
@@ -107,7 +122,9 @@ func (s *store) writesTo(repo string) *writes {
 	if w == nil {
 		w = &writes{
 			slots:   make(chan struct{}, writesInFlight),
+			uploads: semaphore.NewWeighted(everyUpload),
 			running: map[string]bool{},
+			locks:   map[string]time.Time{},
 		}
 
 		s.writes[repo] = w
@@ -116,12 +133,53 @@ func (s *store) writesTo(repo string) *writes {
 	return w
 }
 
-// admit waits for a slot.
-func (w *writes) admit(ctx context.Context) (func(), error) {
+// isHeld says whether a prune has the hold, or is about to get it.
+func (w *writes) isHeld() bool {
+	if !w.uploads.TryAcquire(1) {
+		return true
+	}
+
+	w.uploads.Release(1)
+
+	return false
+}
+
+// tryPrune returns false while a prune runs, or the hold of an earlier one is
+// left. The caller has to unlock pruning.
+func (w *writes) tryPrune() bool {
+	if !w.pruning.TryLock() {
+		return false
+	}
+
+	if w.isHeld() {
+		w.pruning.Unlock()
+
+		return false
+	}
+
+	return true
+}
+
+// admit lets a client add, unless there is a hold. No lock either: its restic
+// would work with an index that the prune is about to replace. To remove a lock
+// is always fine.
+func (w *writes) admit(ctx context.Context, adds bool) (func(), error) {
+	leave := func() {}
+
+	if adds {
+		if !w.uploads.TryAcquire(1) {
+			return nil, errHeld
+		}
+
+		leave = func() { w.uploads.Release(1) }
+	}
+
 	select {
 	case w.slots <- struct{}{}:
-		return func() { <-w.slots }, nil
+		return func() { <-w.slots; leave() }, nil
 	case <-ctx.Done():
+		leave()
+
 		return nil, fmt.Errorf("%w: %w", errBusy, ctx.Err())
 	}
 }
@@ -148,6 +206,54 @@ func (w *writes) claim(t target) (func(), error) {
 	}, nil
 }
 
+// roomForLock returns an error if clients have more locks than the server may
+// remember.
+func (w *writes) roomForLock() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if len(w.locks) >= maxArrivals {
+		maps.DeleteFunc(w.locks, func(_ string, at time.Time) bool { return isDead(at) })
+	}
+
+	if len(w.locks) >= maxArrivals {
+		return fmt.Errorf("%w: %w", errBusy, errTooMany)
+	}
+
+	return nil
+}
+
+// addLock remembers a lock that is stored.
+func (w *writes) addLock(id string, at time.Time) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	w.locks[id] = at
+}
+
+// dropLock forgets one, and returns when a client stored it.
+func (w *writes) dropLock(id string) (at time.Time, known bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	at, known = w.locks[id]
+	delete(w.locks, id)
+
+	return at, known
+}
+
+// clientLocks returns the locks that clients did not remove.
+func (w *writes) clientLocks() map[string]time.Time {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	return maps.Clone(w.locks)
+}
+
+// isDead says whether nobody refreshes a lock. Without a time, or with one ahead,
+// nobody can say that.
+func isDead(at time.Time) bool { return !at.IsZero() && time.Since(at) > lockAge }
+
 // file is where a local disk has an object.
 func (r *repository) file(t target) string {
 	if t.typ == "data" {
@@ -169,6 +275,20 @@ func (s *store) checkMounted() error {
 	}
 
 	return nil
+}
+
+// exists returns an error unless there is a repository.
+func (r *repository) exists(ctx context.Context) error {
+	if err := r.checkMounted(); err != nil {
+		return err
+	}
+
+	size, err := r.stat(ctx, target{typ: typConfig})
+	if err == nil && size < 0 {
+		return errNoRepo
+	}
+
+	return err
 }
 
 // sync makes sure that an object is still there after a power loss.

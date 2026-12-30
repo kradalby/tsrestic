@@ -8,18 +8,20 @@ import (
 	"github.com/kradalby/tsrestic/config"
 )
 
-// The types with rules of their own. The first two have no id.
+// The types with rules of their own. The first three have no id.
 const (
 	typConfig = "config"
 	typCreate = "create"
+	typPrune  = "prune"
 	typKeys   = "keys"
 	typLocks  = "locks"
 )
 
-// target is a parsed request path. id is empty for config, create and a listing.
+// target is a parsed request path. id is empty for config, create, prune and a
+// listing.
 type target struct{ store, repo, typ, id string }
 
-var targetRE = regexp.MustCompile(`^/([^/]+)/([^/]+)/(?:(config)|\?(create)=true|(data|index|keys|locks|snapshots)/([0-9a-f]{64})?)$`)
+var targetRE = regexp.MustCompile(`^/([^/]+)/([^/]+)/(?:(config)|\?(create|prune)=true|(data|index|keys|locks|snapshots)/([0-9a-f]{64})?)$`)
 
 // parse reads the request target as the client sent it. Nothing gets decoded
 // or cleaned, so there is one spelling per object and no second opinion on it
@@ -40,7 +42,7 @@ func (t target) name() string { return t.store + "/" + t.repo }
 func (t target) object() string { return t.typ + "/" + t.id }
 
 func (t target) isList() bool {
-	return t.id == "" && t.typ != typConfig && t.typ != typCreate
+	return t.id == "" && t.typ != typConfig && t.typ != typCreate && t.typ != typPrune
 }
 
 // request builds what a storage gets to see. Its path is made from the parsed

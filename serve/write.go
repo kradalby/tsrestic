@@ -43,7 +43,7 @@ func (r *repository) upload(req *http.Request, t target) (added int64, err error
 
 	w := r.writesTo(r.name)
 
-	done, err := r.beginWrite(req.Context(), w)
+	done, err := r.beginWrite(req.Context(), w, true)
 	if err != nil {
 		return 0, err
 	}
@@ -61,10 +61,20 @@ func (r *repository) upload(req *http.Request, t target) (added int64, err error
 	}
 	defer release()
 
+	if t.typ == typLocks && !r.local {
+		if err := w.roomForLock(); err != nil {
+			return 0, err
+		}
+	}
+
 	defer func() {
 		if err == nil {
 			// If the disk went away meanwhile, this is on the one below.
 			err = r.checkMounted()
+		}
+
+		if err == nil && t.typ == typLocks && !r.local {
+			w.addLock(t.id, time.Now())
 		}
 	}()
 
@@ -99,8 +109,12 @@ func (r *repository) upload(req *http.Request, t target) (added int64, err error
 		return 0, failure(b, err, res.status())
 	}
 
-	if t.typ == typConfig {
+	switch {
+	case t.typ == typConfig:
 		err = r.sync(t)
+	case r.local:
+		// The restic of a prune deletes the old copy next.
+		err = r.readBack(ctx, t, t.id)
 	}
 
 	return size, err
@@ -164,11 +178,11 @@ func failure(b *body, err error, code int) error {
 	}
 }
 
-// remove deletes an object, which action lets only be a lock.
-func (r *repository) remove(ctx context.Context, t target) error {
+// remove deletes an object. For clients action lets it be a lock.
+func (r *repository) remove(ctx context.Context, t target) (err error) {
 	w := r.writesTo(r.name)
 
-	done, err := r.beginWrite(ctx, w)
+	done, err := r.beginWrite(ctx, w, false)
 	if err != nil {
 		return err
 	}
@@ -180,6 +194,17 @@ func (r *repository) remove(ctx context.Context, t target) error {
 		return err
 	}
 	defer release()
+
+	if t.typ == typLocks {
+		// Ahead of the storage, or a prune would miss it in a list.
+		if at, known := w.dropLock(t.id); known {
+			defer func() {
+				if err != nil {
+					w.addLock(t.id, at)
+				}
+			}()
+		}
+	}
 
 	ctx, cancel := detach(ctx)
 	defer cancel()
@@ -209,10 +234,14 @@ func detach(ctx context.Context) (context.Context, context.CancelFunc) {
 }
 
 // beginWrite returns once the write may start.
-func (r *repository) beginWrite(ctx context.Context, w *writes) (func(), error) {
-	done, err := w.admit(ctx)
-	if err != nil {
-		return nil, err
+func (r *repository) beginWrite(ctx context.Context, w *writes, adds bool) (func(), error) {
+	done := func() {}
+
+	if !r.local {
+		var err error
+		if done, err = w.admit(ctx, adds); err != nil {
+			return nil, err
+		}
 	}
 
 	if err := r.checkMounted(); err != nil {
@@ -369,21 +398,26 @@ var (
 	errRule     = &refusal{http.StatusForbidden, "rule", "this server only adds: no delete, no overwrite"}
 	errNoRepo   = &refusal{http.StatusNotFound, "rule", "no such repository"}
 	// Not a 404, of which restic says that the object does not exist.
-	errNoConfig  = &refusal{http.StatusForbidden, "rule", "repository has no config: init comes first"}
-	errBrowser   = &refusal{http.StatusForbidden, "rule", "not for web pages"}
-	errListV1    = &refusal{http.StatusBadRequest, "rule", "only version 2 of the list API"}
-	errExists    = &refusal{http.StatusForbidden, "rule", "object exists"}
-	errNoLength  = &refusal{http.StatusLengthRequired, "rule", "Content-Length is required"}
-	errTooLarge  = &refusal{http.StatusRequestEntityTooLarge, "rule", "object is too large"}
-	errContent   = &refusal{http.StatusBadRequest, "rule", "content does not match the name"}
-	errUnmounted = &refusal{http.StatusServiceUnavailable, "unmounted", "store is not there"}
-	errBusy      = &refusal{http.StatusServiceUnavailable, "busy", "try again soon"}
-	errAborted   = &refusal{http.StatusBadRequest, "aborted", "upload ended early"}
-	errWhoIs     = &refusal{http.StatusServiceUnavailable, "whois", "caller cannot be looked up"}
-	errFull      = &refusal{http.StatusInsufficientStorage, "full", "storage is full"}
-	errDamaged   = &refusal{http.StatusBadGateway, "damaged", "stored object is damaged"}
-	errCutShort  = &refusal{http.StatusBadGateway, "cut_short", "download ended early"}
-	errBackend   = &refusal{http.StatusBadGateway, "storage", "storage failed"}
+	errNoConfig   = &refusal{http.StatusForbidden, "rule", "repository has no config: init comes first"}
+	errBrowser    = &refusal{http.StatusForbidden, "rule", "not for web pages"}
+	errListV1     = &refusal{http.StatusBadRequest, "rule", "only version 2 of the list API"}
+	errExists     = &refusal{http.StatusForbidden, "rule", "object exists"}
+	errNoLength   = &refusal{http.StatusLengthRequired, "rule", "Content-Length is required"}
+	errTooLarge   = &refusal{http.StatusRequestEntityTooLarge, "rule", "object is too large"}
+	errContent    = &refusal{http.StatusBadRequest, "rule", "content does not match the name"}
+	errHeld       = &refusal{http.StatusServiceUnavailable, "held", "repository is held for a prune: try again later"}
+	errPruning    = &refusal{http.StatusConflict, "held", "a prune of the repository is running"}
+	errPlain      = &refusal{http.StatusForbidden, "rule", "a prune needs https"}
+	errNoPrune    = &refusal{http.StatusForbidden, "rule", "the server has no prune rules for the repository"}
+	errNoPassword = &refusal{http.StatusBadRequest, "rule", "no password"}
+	errUnmounted  = &refusal{http.StatusServiceUnavailable, "unmounted", "store is not there"}
+	errBusy       = &refusal{http.StatusServiceUnavailable, "busy", "try again soon"}
+	errAborted    = &refusal{http.StatusBadRequest, "aborted", "upload ended early"}
+	errWhoIs      = &refusal{http.StatusServiceUnavailable, "whois", "caller cannot be looked up"}
+	errFull       = &refusal{http.StatusInsufficientStorage, "full", "storage is full"}
+	errDamaged    = &refusal{http.StatusBadGateway, "damaged", "stored object is damaged"}
+	errCutShort   = &refusal{http.StatusBadGateway, "cut_short", "download ended early"}
+	errBackend    = &refusal{http.StatusBadGateway, "storage", "storage failed"}
 	// Nobody gets an answer to these two.
 	errConns       = &refusal{http.StatusServiceUnavailable, "connections", "too many connections"}
 	errClientConns = &refusal{http.StatusServiceUnavailable, "client_connections", "too many connections from one client"}
@@ -391,7 +425,7 @@ var (
 
 // refusals has one of each reason.
 var refusals = []*refusal{
-	errPath, errIdentity, errCap, errRule, errUnmounted, errBusy, errAborted,
+	errPath, errIdentity, errCap, errRule, errHeld, errUnmounted, errBusy, errAborted,
 	errWhoIs, errFull, errDamaged, errCutShort, errBackend, errConns, errClientConns,
 }
 

@@ -99,6 +99,16 @@ func (s *Server) Run(ctx context.Context) error {
 		s.start(ctx, g, ln, h)
 	}
 
+	for tailnet, stores := range s.stores {
+		for store := range stores {
+			g.Go(func() error {
+				s.watchArrivals(ctx, tailnet, store)
+
+				return nil
+			})
+		}
+	}
+
 	return g.Wait()
 }
 

@@ -160,3 +160,21 @@ func eachFile(dir string, f func(os.FileInfo) error) error {
 		}
 	}
 }
+
+// directories returns the names of the directories in dir.
+func directories(dir string) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+
+	var names []string
+
+	for _, e := range entries {
+		if e.IsDir() {
+			names = append(names, e.Name())
+		}
+	}
+
+	return names, nil
+}

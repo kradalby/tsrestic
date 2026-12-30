@@ -9,11 +9,17 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
+	"time"
 
+	"github.com/arl/statsviz"
 	"github.com/kradalby/kra/tsauth"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"tailscale.com/client/local"
+	"tailscale.com/ipn"
 	"tailscale.com/tailcfg/peercap"
+	"tailscale.com/tsweb"
 
 	"github.com/kradalby/tsrestic/authz"
 	"github.com/kradalby/tsrestic/config"
@@ -22,6 +28,8 @@ import (
 const (
 	// listV2 is the version of the list API that has sizes.
 	listV2 = "application/vnd.x.restic.rest.v2"
+	// opsCap opens /metrics and /debug, on every service of the fleet.
+	opsCap peercap.Cap = "kradalby.no/cap/ops"
 )
 
 // node serves the stores of one tailnet to its callers.
@@ -30,6 +38,7 @@ type node struct {
 	conf    *config.Tailnet
 	stores  map[string]*store
 	tailnet tsauth.Tailnet
+	ops     http.Handler // nil unless the node has ops
 	metrics *metrics
 	log     *slog.Logger
 }
@@ -47,10 +56,27 @@ func (s *Server) Node(name string, tailnet tsauth.Tailnet) (http.Handler, error)
 		log:     s.log.With("tailnet", name),
 	}
 
+	s.metrics.nodeUp(name, n.up)
+
+	if n.conf.Ops {
+		ops, err := opsHandler(tailnet, s.gather, n.log)
+		if err != nil {
+			return nil, err
+		}
+
+		n.ops = ops
+	}
+
 	return n, nil
 }
 
 func (n *node) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if n.ops != nil && (r.URL.Path == "/metrics" || r.URL.Path == "/debug" || strings.HasPrefix(r.URL.Path, "/debug/")) {
+		n.ops.ServeHTTP(w, r)
+
+		return
+	}
+
 	t, parsed := parse(r.RequestURI)
 	res := &counted{ResponseWriter: w}
 
@@ -196,6 +222,57 @@ func readResult(w *counted, req *http.Request, err error) error {
 	}
 }
 
+// up says whether the node runs under the name that clients dial. Control
+// adds a -1 to a name that is taken.
+func (n *node) up() float64 {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	st, err := n.tailnet.StatusWithoutPeers(ctx)
+	if err != nil || st == nil || st.Self == nil || st.BackendState != ipn.Running.String() {
+		return 0
+	}
+
+	if name, _, _ := strings.Cut(st.Self.DNSName, "."); name != n.conf.Hostname {
+		return 0
+	}
+
+	return 1
+}
+
+// opsHandler serves /metrics and /debug to callers with opsCap.
+func opsHandler(tailnet tsauth.Tailnet, gather prometheus.Gatherer, log *slog.Logger) (http.Handler, error) {
+	metrics := promhttp.HandlerFor(gather, promhttp.HandlerOpts{})
+	mux := http.NewServeMux()
+	debug := tsweb.Debugger(mux)
+	debug.URL("/metrics", "Metrics (Prometheus)")
+
+	if err := statsviz.Register(mux); err != nil {
+		return nil, fmt.Errorf("registering statsviz: %w", err)
+	}
+
+	debug.URL("/debug/statsviz", "Statsviz")
+
+	conf := tsauth.Config{Cap: opsCap, Tailnet: tailnet, Log: log}
+
+	admin, err := tsauth.Require(conf, mux)
+
+	conf.Allow = func(c tsauth.Cap) bool { return c.Admin || c.Metrics }
+	scrape, err2 := tsauth.Require(conf, metrics)
+
+	if err := errors.Join(err, err2); err != nil {
+		return nil, fmt.Errorf("guarding /debug: %w", err)
+	}
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/metrics" {
+			scrape.ServeHTTP(w, r)
+		} else {
+			admin.ServeHTTP(w, r)
+		}
+	}), nil
+}
+
 // counted remembers what became of the answer.
 type counted struct {
 	http.ResponseWriter
@@ -242,14 +319,17 @@ func (c *counted) refuse(log *slog.Logger, r *http.Request, err error) {
 }
 
 type metrics struct {
+	reg      prometheus.Registerer
 	requests *prometheus.CounterVec
 	rejects  *prometheus.CounterVec
 	received *prometheus.CounterVec
+	arrivals *prometheus.GaugeVec
 }
 
 func newMetrics(reg prometheus.Registerer) *metrics {
 	labels := []string{"tailnet", "store", "repo", "type"}
 	m := &metrics{
+		reg: reg,
 		requests: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "tsrestic_requests_total", Help: "Requests for repositories.",
 		}, []string{"tailnet", "method", "type", "code"}),
@@ -259,10 +339,20 @@ func newMetrics(reg prometheus.Registerer) *metrics {
 		received: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "tsrestic_received_bytes_total", Help: "Bytes of stored objects.",
 		}, labels),
+		arrivals: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "tsrestic_snapshot_arrival_timestamp_seconds", Help: "When the newest snapshot of a repository arrived.",
+		}, labels[:3]),
 	}
-	reg.MustRegister(m.requests, m.rejects, m.received)
+	reg.MustRegister(m.requests, m.rejects, m.received, m.arrivals)
 
 	return m
+}
+
+func (m *metrics) nodeUp(tailnet string, up func() float64) {
+	m.reg.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "tsrestic_node_up", Help: "Whether the node in the tailnet runs under its wanted name.",
+		ConstLabels: prometheus.Labels{"tailnet": tailnet},
+	}, up))
 }
 
 // addTailnet creates every series of the rejects, so that a missing one means a

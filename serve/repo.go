@@ -37,6 +37,8 @@ type store struct {
 	// root is the directory of the store. Empty in a cloud.
 	root string
 	open func(repo string, appendOnly bool) (storage, error)
+	// repos returns the names of the directories in it.
+	repos func(ctx context.Context) ([]string, error)
 
 	mu sync.Mutex
 	// writes has an entry for each repository that somebody wrote to. None goes
@@ -62,6 +64,7 @@ func newStore(conf *config.Store) (*store, error) {
 		}
 
 		s.open = func(repo string, appendOnly bool) (storage, error) { return r.Repo(repo, appendOnly), nil }
+		s.repos = r.Repos
 
 		return s, nil
 	}
@@ -71,6 +74,7 @@ func newStore(conf *config.Store) (*store, error) {
 	s.open = func(repo string, appendOnly bool) (storage, error) {
 		return newDisk(filepath.Join(conf.Path, repo), appendOnly, warned)
 	}
+	s.repos = func(context.Context) ([]string, error) { return directories(conf.Path) }
 
 	return s, nil
 }

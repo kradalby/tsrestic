@@ -19,6 +19,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	"tailscale.com/client/local"
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tailcfg"
 
 	"github.com/kradalby/tsrestic/config"
@@ -424,6 +425,63 @@ func TestListBreaks(t *testing.T) {
 	require.InDelta(t, 1, testutil.ToFloat64(s.metrics.rejects.WithLabelValues("n", "cut_short")), 0)
 }
 
+func TestOps(t *testing.T) {
+	s := newSite(t, "disk", func(c *config.Config) { c.Tailnets["n"].Ops = true })
+	s.tailnet.status = &ipnstate.Status{BackendState: "Running", Self: &ipnstate.PeerStatus{DNSName: "n.example.ts.net."}}
+
+	get := func(path string) int {
+		return s.raw(t, "GET "+path+" HTTP/1.1\r\nHost: n.example.ts.net\r\n\r\n")
+	}
+	grant := func(value tailcfg.RawMessage) {
+		s.tailnet.caps = tailcfg.PeerCapMap{testCap: {`{"action":["read","append"],"repo":["s/mine"]}`}}
+		if value != "" {
+			s.tailnet.caps[opsCap] = []tailcfg.RawMessage{value}
+		}
+	}
+
+	grant("")
+	require.Equal(t, 403, get("/metrics"))
+	require.Equal(t, 403, get("/debug/"))
+	require.Equal(t, 200, get("/s/mine/config"))
+
+	grant(`{"metrics":true}`)
+	require.Equal(t, 200, get("/metrics"))
+
+	for _, path := range []string{"/debug", "/debug/", "/debug/vars", "/%64ebug/vars", "/debug/../metrics", "/debug/../s/mine/config"} {
+		require.Equal(t, 403, get(path), path)
+	}
+
+	grant(`{"admin":true}`)
+	require.Equal(t, 200, get("/debug/"))
+	require.Equal(t, 200, get("/debug/statsviz/"))
+
+	s = newSite(t, "disk")
+	s.tailnet.caps = tailcfg.PeerCapMap{opsCap: {`{"admin":true}`}}
+
+	require.Equal(t, 400, get("/metrics"), "a tailnet without ops")
+	require.Equal(t, 400, get("/debug/"))
+}
+
+func TestNodeUp(t *testing.T) {
+	s := newSite(t, "disk")
+	up := func(want string) {
+		t.Helper()
+		require.NoError(t, testutil.GatherAndCompare(s.gather, strings.NewReader(
+			"# HELP tsrestic_node_up Whether the node in the tailnet runs under its wanted name.\n# TYPE tsrestic_node_up gauge\ntsrestic_node_up{tailnet=\"n\"} "+want+"\n"),
+			"tsrestic_node_up"))
+	}
+
+	up("0")
+
+	for name, want := range map[string]string{"n.example.ts.net.": "1", "n-1.example.ts.net.": "0", "": "0"} {
+		s.tailnet.status = &ipnstate.Status{BackendState: "Running", Self: &ipnstate.PeerStatus{DNSName: name}}
+		up(want)
+	}
+
+	s.tailnet.status = &ipnstate.Status{BackendState: "NeedsLogin", Self: &ipnstate.PeerStatus{DNSName: "n.example.ts.net."}}
+	up("0")
+}
+
 func TestMetrics(t *testing.T) {
 	s := newSite(t, "disk")
 
@@ -441,7 +499,7 @@ func TestMetrics(t *testing.T) {
 
 	// All but the requests is there before anyone calls.
 	require.Equal(t, map[string]int{
-		"tsrestic_rejects_total": 14,
+		"tsrestic_node_up": 1, "tsrestic_rejects_total": 14,
 	}, names())
 
 	// A name that nobody stored anything under gets no series.

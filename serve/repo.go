@@ -64,6 +64,12 @@ type writes struct {
 	// locks has when a client stored each lock that it did not remove, because a
 	// cloud may leave one out of a list.
 	locks map[string]time.Time
+	// expired has the locks of clients that a prune removed, and whether there was
+	// a hold since.
+	expired map[string]bool
+	// late says that a client may still finish a backup whose lock expired, and
+	// whose packs are gone.
+	late bool
 	// pruneLocks has those of the prune that runs.
 	pruneLocks map[string]bool
 	// known has what the storage has to list, or must not, by type.
@@ -139,6 +145,7 @@ func (s *store) writesTo(repo string) *writes {
 			running: map[string]bool{},
 			locks:   map[string]time.Time{},
 
+			expired:    map[string]bool{},
 			pruneLocks: map[string]bool{},
 			known:      noFacts(),
 			deleted:    map[objectKey]fact{},
@@ -258,6 +265,60 @@ func (w *writes) addLock(id string, at time.Time, ofPrune bool) {
 	} else {
 		w.locks[id] = at
 	}
+}
+
+// expire says that a prune removes the lock of a client.
+func (w *writes) expire(id string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if len(w.expired) < maxArrivals {
+		w.expired[id] = false
+	}
+}
+
+// held says that a prune has the hold. What clients stored by then is safe, but not
+// what one of them adds later without a new lock.
+func (w *writes) held() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	for lock := range w.expired {
+		w.expired[lock] = true
+		w.late = true
+	}
+}
+
+// begin says that a client stored a lock, so it saw what the prune left.
+func (w *writes) begin() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	w.late = false
+}
+
+// wake says that a client removes a lock. restic can wake up and refresh one that
+// expired: it stores the next, removes this one, and does not notice.
+func (w *writes) wake(id string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if !w.expired[id] {
+		return
+	}
+
+	w.late = true
+	// One of them is the next, and gets refreshed too.
+	for lock := range w.locks {
+		w.expired[lock] = true
+	}
+}
+
+func (w *writes) isLate() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	return w.late
 }
 
 // dropLock forgets one, and returns when a client stored it.

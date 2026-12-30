@@ -226,6 +226,53 @@ func TestBackupMeetsHold(t *testing.T) {
 	}
 }
 
+// TestLateSnapshot: a client is away for so long that a prune takes its lock for
+// dead, and removes the packs that no snapshot has yet. Then it goes on.
+func TestLateSnapshot(t *testing.T) {
+	s := newPruneSite(t, "disk")
+	src := s.fill(t, "mine", 0)
+	addFile(t, src)
+
+	server, err := url.Parse(s.url)
+	require.NoError(t, err)
+
+	reached, proceed := make(chan struct{}), make(chan struct{})
+	arrives := sync.OnceFunc(func() { close(reached) })
+	proxy := httputil.NewSingleHostReverseProxy(server)
+	network := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/snapshots/") {
+			arrives()
+			await(t, proceed)
+		}
+
+		proxy.ServeHTTP(w, r)
+	}))
+	t.Cleanup(network.Close)
+
+	var out lockedBuffer
+
+	backup := s.backupTo(t.Context(), t, network.URL, src, &out)
+	await(t, reached)
+
+	w := s.store.writesTo("mine")
+	for lock := range w.clientLocks() {
+		w.addLock(lock, time.Now().Add(-36*time.Minute), false)
+	}
+
+	packs := len(s.packs(t))
+	_, err = s.prune(t)
+	require.NoError(t, err)
+	require.Less(t, len(s.packs(t)), packs)
+
+	close(proceed)
+	require.Error(t, ends(t, backup))
+	require.Contains(t, out.String(), "403")
+	require.Len(t, s.snapshots(t), 1)
+
+	require.NoError(t, ends(t, s.backup(t.Context(), t, s.url, src)))
+	s.must(t, "mine", "check", "--read-data")
+}
+
 // bringBack returns a directory with src and what only its first backup in s has.
 func bringBack(t *testing.T, s *pruneSite, src string) string {
 	t.Helper()

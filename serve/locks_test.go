@@ -102,6 +102,47 @@ func TestHiddenLock(t *testing.T) {
 	require.Equal(t, 200, s.add(t, "locks", "a lock"))
 }
 
+// TestWokenClient: restic wakes up and refreshes a lock that a prune removed. It
+// does not notice, so its new lock must not pass for that of another backup.
+func TestWokenClient(t *testing.T) {
+	s := newSite(t, "disk")
+	unlock := func(name string) { s.do(t, http.MethodDelete, "/s/mine/locks/"+id(name), "") }
+	stores := func(want int, content string) {
+		t.Helper()
+
+		for _, typ := range []string{"snapshots", "index", "data"} {
+			require.Equal(t, want, s.add(t, typ, content), typ)
+		}
+	}
+
+	require.Equal(t, 200, s.add(t, "locks", "first"))
+	stores(200, "a")
+
+	s.store.writesTo("mine").addLock(id("first"), time.Now().Add(-36*time.Minute), false)
+
+	p := s.pruner(t)
+	_, err := p.liveLocks(t.Context())
+	require.NoError(t, err)
+	unlock("first")
+	stores(200, "of one that still works")
+
+	taken, err := p.tryHold(t.Context(), time.Minute)
+	require.NoError(t, err)
+	require.True(t, taken)
+	s.store.writesTo("mine").uploads.Release(everyUpload)
+	stores(403, "b")
+	stores(200, "a") // a retry, whose first try had come through
+
+	for _, refresh := range [][2]string{{"second", "first"}, {"third", "second"}} {
+		require.Equal(t, 200, s.add(t, "locks", refresh[0]))
+		unlock(refresh[1])
+		stores(403, "b")
+	}
+
+	require.Equal(t, 200, s.add(t, "locks", "of another"))
+	stores(200, "b")
+}
+
 // TestLockTime: nobody can say that such a lock is dead.
 func TestLockTime(t *testing.T) {
 	for _, at := range []time.Time{{}, time.Now().Add(time.Hour)} {

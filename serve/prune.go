@@ -362,6 +362,8 @@ func (p *pruner) tryHold(ctx context.Context, atMost time.Duration) (taken bool,
 
 	live, dead, err := p.lockTimes(look)
 	if err == nil && live+len(dead) == 0 {
+		p.writesTo(p.name).held()
+
 		return true, nil
 	}
 
@@ -525,6 +527,8 @@ func (p *pruner) liveLocks(ctx context.Context) (int, error) {
 
 	for lock, at := range dead {
 		p.sayf("removing the dead lock %s of %s", lock, at.Format(time.RFC3339))
+
+		p.writesTo(p.name).expire(lock)
 
 		if err := p.removeObject(ctx, typLocks, lock); err != nil {
 			return 0, err

@@ -82,6 +82,10 @@ func (r *repository) upload(req *http.Request, t target) (added int64, err error
 			}
 		case t.typ == typLocks:
 			w.addLock(t.id, time.Now(), r.local)
+
+			if !r.local {
+				w.begin()
+			}
 		default:
 			w.note(t.typ, t.id, there, r.local)
 		}
@@ -112,7 +116,7 @@ func (r *repository) upload(req *http.Request, t target) (added int64, err error
 		return 0, errExists
 	}
 
-	if err := r.mayStore(ctx, t); err != nil {
+	if err := r.mayStore(ctx, w, t); err != nil {
 		return 0, err
 	}
 
@@ -161,13 +165,16 @@ func (r *repository) mayWrite(ctx context.Context, t target) error {
 }
 
 // mayStore is the last look ahead of a new object.
-func (r *repository) mayStore(ctx context.Context, t target) error {
-	if t.isInit() && r.root == "" {
+func (r *repository) mayStore(ctx context.Context, w *writes, t target) error {
+	switch {
+	case t.isInit() && r.root == "":
 		// Any look for a config may have been wrong.
 		return r.isUnused(ctx)
+	case !t.isInit() && t.typ != typLocks && !r.local && w.isLate():
+		return errLate
+	default:
+		return nil
 	}
-
-	return nil
 }
 
 // isUnused returns an error if anything says that somebody uses the repository. A
@@ -245,6 +252,10 @@ func (r *repository) remove(ctx context.Context, t target) (err error) {
 	defer release()
 
 	if t.typ == typLocks {
+		if !r.local {
+			w.wake(t.id)
+		}
+
 		// Ahead of the storage, or a prune would miss it in a list.
 		if at, known := w.dropLock(t.id); known {
 			defer func() {
@@ -459,6 +470,7 @@ var (
 	errNoConfig   = &refusal{http.StatusForbidden, "rule", "repository has no config: init comes first"}
 	errInUse      = &refusal{http.StatusForbidden, "rule", "the config of a repository in use is missing: a person has to look"}
 	errSent       = &refusal{http.StatusForbidden, "rule", "restic does not delete what it sends again"}
+	errLate       = &refusal{http.StatusForbidden, "rule", "the lock of a backup expired and a prune removed it: run the backup again"}
 	errBrowser    = &refusal{http.StatusForbidden, "rule", "not for web pages"}
 	errListV1     = &refusal{http.StatusBadRequest, "rule", "only version 2 of the list API"}
 	errExists     = &refusal{http.StatusForbidden, "rule", "object exists"}

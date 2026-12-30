@@ -1,0 +1,93 @@
+# enable-all / disable-few; the disable list is headscale's, the house
+# reference, plus the names that golangci-lint gave some of them since.
+version: "2"
+
+linters:
+  default: all
+  disable:
+    - canonicalheader
+    - cyclop
+    - depguard
+    - dupl
+    - exhaustruct
+    - exhaustruct_v5
+    - funcorder
+    - funlen
+    - gochecknoglobals
+    - gochecknoinits
+    - gocognit
+    - godox
+    - gomodguard
+    - interfacebloat
+    - ireturn
+    - lll
+    - maintidx
+    - makezero
+    - mnd
+    - musttag
+    - nestif
+    - nolintlint
+    - paralleltest
+    - revive
+    - tagliatelle
+    - testpackage
+    - varnamelen
+    - wrapcheck
+    - wsl
+    # Not in headscale's list: they are about taste, and other small repos of
+    # the house leave them out too.
+    - err113
+    - noinlineerr
+    - nonamedreturns
+    - wsl_v5
+  settings:
+    goconst:
+      ignore-tests: true
+      min-occurrences: 5
+      min-len: 6
+    forbidigo:
+      forbid:
+        - pattern: 'time\.Sleep'
+          msg: Use require.EventuallyWithT in tests, a backoff or synchronization elsewhere.
+      analyze-types: true
+    gosec:
+      excludes:
+        # Sees a client's path in every file name. serve/path.go lets nothing
+        # through but the names of a store and a repository, a type and a hash.
+        - G703
+    nlreturn:
+      block-size: 4
+  exclusions:
+    generated: lax
+    presets:
+      - comments
+      - common-false-positives
+      - legacy
+      - std-error-handling
+    rules:
+      - path: _test\.go
+        linters:
+          - bodyclose
+          - dupword
+          - errcheck
+          - forcetypeassert
+          - gosec
+          - noctx
+          - prealloc
+          - thelper
+          # Paths of sockets have to be shorter than what t.TempDir makes.
+          - usetesting
+    paths:
+      - bench
+
+formatters:
+  enable:
+    - gofumpt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/kradalby/tsrestic
+  exclusions:
+    paths:
+      - bench

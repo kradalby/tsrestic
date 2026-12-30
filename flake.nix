@@ -54,7 +54,7 @@
       overlays.default = final: _: { tsrestic = callApp final; };
       nixosModules.default = import ./nix/module.nix { inherit callApp; };
     }
-    // flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ] (
+    // flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" ] (
       system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
@@ -95,15 +95,18 @@
                 "-timeout=30m"
               ];
               nativeCheckInputs = [ pkgs.restic ];
-              testEnv =
-                "export FORGE_BIN=${forge pkgs}"
-                + pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux "\nexport MODULE_CONFIG=${self.checks.${system}.module}";
+              testEnv = "export FORGE_BIN=${forge pkgs}\nexport MODULE_CONFIG=${self.checks.${system}.module}";
             }
           );
           golangci-lint = kn.goLint c;
           formatting = kn.goFormat c;
+          module = import ./nix/tests/module.nix {
+            inherit nixpkgs pkgs;
+            module = self.nixosModules.default;
+          };
         }
-        // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (
+        # Builders for ARM have no KVM, and the machines do not boot in time without.
+        // pkgs.lib.optionalAttrs (system == "x86_64-linux") (
           let
             vmTest =
               file:
@@ -116,10 +119,6 @@
               );
           in
           {
-            module = import ./nix/tests/module.nix {
-              inherit nixpkgs pkgs;
-              module = self.nixosModules.default;
-            };
             vm = vmTest ./nix/tests/service.nix;
             grants = vmTest ./nix/tests/grants.nix;
           }

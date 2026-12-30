@@ -14,13 +14,13 @@
   };
 
   outputs =
-    args:
+    { self, ... }@args:
     let
       inputs = (import ./.tack) {
         overrides = args.tackOverrides or { };
         flakeInputs = args;
       };
-      inherit (inputs) nixpkgs flake-utils;
+      inherit (inputs) nixpkgs flake-utils headscale;
       kn = inputs.kranix.lib;
       callApp = pkgs: kn.callGoApp pkgs inputs.go ./package.nix { };
       common = pkgs: {
@@ -95,12 +95,35 @@
                 "-timeout=30m"
               ];
               nativeCheckInputs = [ pkgs.restic ];
-              testEnv = "export FORGE_BIN=${forge pkgs}";
+              testEnv =
+                "export FORGE_BIN=${forge pkgs}"
+                + pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux "\nexport MODULE_CONFIG=${self.checks.${system}.module}";
             }
           );
           golangci-lint = kn.goLint c;
           formatting = kn.goFormat c;
-        };
+        }
+        // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (
+          let
+            vmTest =
+              file:
+              pkgs.testers.runNixOSTest (
+                import file {
+                  module = self.nixosModules.default;
+                  inherit (headscale.nixosModules) testkit;
+                  testkitPeer = headscale.nixosModules.testkit-peer;
+                }
+              );
+          in
+          {
+            module = import ./nix/tests/module.nix {
+              inherit nixpkgs pkgs;
+              module = self.nixosModules.default;
+            };
+            vm = vmTest ./nix/tests/service.nix;
+            grants = vmTest ./nix/tests/grants.nix;
+          }
+        );
       }
     );
 }

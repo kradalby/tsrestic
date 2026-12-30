@@ -1,0 +1,23 @@
+Arm the resend timer for data that is unacknowledged while nothing counts as in flight.
+Found here: no upstream pull request for it is known.
+TODO(gvisor-patches): drop once the gVisor in go.mod arms it, see
+https://github.com/kradalby/tsnixcache/issues/14.
+
+--- a/pkg/tcpip/transport/tcp/snd.go
++++ b/pkg/tcpip/transport/tcp/snd.go
+@@ -1118,11 +1118,10 @@
+ 			s.schedulePTO()
+ 		} else if !s.resendTimer.enabled() {
+ 			s.probeTimer.disable()
+-			if s.Outstanding > 0 {
+-				// Enable the resend timer if it's not enabled yet and there is
+-				// outstanding data.
+-				s.resendTimer.enable(s.RTO)
+-			}
++			// Enable the resend timer if it's not enabled yet. Data is
++			// unacknowledged here even if Outstanding is 0, as SetPipe()
++			// leaves lost segments out of it.
++			s.resendTimer.enable(s.RTO)
+ 		}
+ 	}
+ }

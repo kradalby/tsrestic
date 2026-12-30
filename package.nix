@@ -8,6 +8,7 @@ let
   gvisorPatches = [
     ./nix/patches/gvisor-16081.patch
     ./nix/patches/gvisor-17684.patch
+    ./nix/patches/gvisor-resend-timer.patch
   ];
 in
 buildGoModule {

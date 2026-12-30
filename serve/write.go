@@ -384,12 +384,15 @@ var (
 	errDamaged   = &refusal{http.StatusBadGateway, "damaged", "stored object is damaged"}
 	errCutShort  = &refusal{http.StatusBadGateway, "cut_short", "download ended early"}
 	errBackend   = &refusal{http.StatusBadGateway, "storage", "storage failed"}
+	// Nobody gets an answer to these two.
+	errConns       = &refusal{http.StatusServiceUnavailable, "connections", "too many connections"}
+	errClientConns = &refusal{http.StatusServiceUnavailable, "client_connections", "too many connections from one client"}
 )
 
 // refusals has one of each reason.
 var refusals = []*refusal{
 	errPath, errIdentity, errCap, errRule, errUnmounted, errBusy, errAborted,
-	errWhoIs, errFull, errDamaged, errCutShort, errBackend,
+	errWhoIs, errFull, errDamaged, errCutShort, errBackend, errConns, errClientConns,
 }
 
 func asRefusal(err error) *refusal {

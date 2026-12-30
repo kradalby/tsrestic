@@ -440,3 +440,11 @@ func TestNoState(t *testing.T) {
 		require.Empty(t, left)
 	})
 }
+
+// TestStartFails has a tailnet whose key is missing. Nothing may answer then.
+func TestStartFails(t *testing.T) {
+	s := newSite(t, "disk")
+	s.conf.Tailnets["n"].AuthKeyFile = filepath.Join(s.root, "missing")
+
+	require.ErrorIs(t, s.Run(t.Context()), fs.ErrNotExist)
+}

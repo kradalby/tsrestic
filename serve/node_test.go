@@ -441,7 +441,7 @@ func TestMetrics(t *testing.T) {
 
 	// All but the requests is there before anyone calls.
 	require.Equal(t, map[string]int{
-		"tsrestic_rejects_total": 12,
+		"tsrestic_rejects_total": 14,
 	}, names())
 
 	// A name that nobody stored anything under gets no series.

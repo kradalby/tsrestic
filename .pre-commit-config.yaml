@@ -35,3 +35,10 @@ repos:
         language: system
         types: [go]
         pass_filenames: false
+
+      - id: nix-build-checks
+        name: nix build checks
+        entry: bash -c 'nix build --fallback .#checks.x86_64-linux.build .#checks.x86_64-linux.golangci-lint .#checks.x86_64-linux.formatting'
+        language: system
+        files: ^(flake\.nix|package\.nix|\.tack/pins\.lock\.json|go\.(mod|sum))$
+        pass_filenames: false
